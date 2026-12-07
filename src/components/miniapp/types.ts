@@ -13,6 +13,7 @@ export interface MiniAppSessionResponse {
   config: {
     miniapp_title: string;
     miniapp_subtitle: string;
+    miniapp_banner_url?: string;
     monetag_zone_id: string;
     monetag_sdk_url: string;
     referral_enabled: boolean;

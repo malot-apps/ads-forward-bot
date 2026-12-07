@@ -537,6 +537,7 @@ export const MiniAppView: React.FC<MiniAppViewProps> = ({
               <HeroCard
                 title={data.config.miniapp_title}
                 subtitle={data.config.miniapp_subtitle}
+                bannerUrl={data.config.miniapp_banner_url}
                 unlocked={unlocked}
                 stepsCompleted={stepsDone}
                 onStartAction={() => {

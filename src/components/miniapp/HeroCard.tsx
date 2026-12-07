@@ -1,12 +1,14 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { motion } from 'motion/react';
 import { ArrowDown, CheckCircle2, ShieldCheck } from 'lucide-react';
+import { resolveApiUrl } from '../../api';
 
-const BANNER_IMAGE = '/src/assets/images/miniapp_neon_banner_1796661599623.jpg';
+const DEFAULT_BANNER_IMAGE = '/src/assets/images/miniapp_neon_banner_1796661599623.jpg';
 
 interface HeroCardProps {
   title: string;
   subtitle: string;
+  bannerUrl?: string;
   unlocked: boolean;
   stepsCompleted: number;
   onStartAction: () => void;
@@ -15,11 +17,24 @@ interface HeroCardProps {
 export const HeroCard: React.FC<HeroCardProps> = ({
   title,
   subtitle,
+  bannerUrl,
   unlocked,
   stepsCompleted,
   onStartAction,
 }) => {
+  const cleanBanner = (bannerUrl || '').trim();
+  const isRemoved = cleanBanner === 'none';
+  const rawImageSrc = !cleanBanner ? DEFAULT_BANNER_IMAGE : cleanBanner;
+  const resolvedImageSrc =
+    rawImageSrc.startsWith('/api/') || rawImageSrc.startsWith('/uploads/')
+      ? resolveApiUrl(rawImageSrc)
+      : rawImageSrc;
+
   const [imgError, setImgError] = useState(false);
+
+  useEffect(() => {
+    setImgError(false);
+  }, [resolvedImageSrc]);
 
   return (
     <motion.section
@@ -28,30 +43,14 @@ export const HeroCard: React.FC<HeroCardProps> = ({
       transition={{ duration: 0.24, ease: [0.16, 1, 0.3, 1] }}
       className="rounded-3xl overflow-hidden neon-glass neon-border-glow"
     >
-      <div className="relative h-40 sm:h-44 bg-[#070D1D]">
-        {!imgError ? (
-          <img
-            src={BANNER_IMAGE}
-            alt={title || 'প্রিমিয়াম অ্যাক্সেস পোর্টাল ব্যানার'}
-            referrerPolicy="no-referrer"
-            onError={() => setImgError(true)}
-            className="w-full h-full object-cover"
-          />
-        ) : (
-          <div
-            className="w-full h-full flex items-center justify-center"
-            style={{
-              background:
-                'radial-gradient(circle at 30% 30%, rgba(14, 165, 233, 0.35), transparent 60%), linear-gradient(135deg, #050811 0%, #0b1630 100%)',
-            }}
-          >
-            <ShieldCheck className="w-12 h-12 text-sky-400/60" />
-          </div>
-        )}
-
-        <div className="absolute inset-0 bg-gradient-to-t from-[#0B1120] via-[#0B1120]/55 to-transparent" />
-
-        <div className="absolute bottom-4 left-5 right-5">
+      {isRemoved ? (
+        <div
+          className="px-5 pt-6 pb-4 border-b border-slate-800/60"
+          style={{
+            background:
+              'radial-gradient(circle at 20% 20%, rgba(14, 165, 233, 0.2), transparent 65%), linear-gradient(135deg, #070d1d 0%, #0b1120 100%)',
+          }}
+        >
           <h1
             className="text-xl sm:text-2xl font-bold text-white leading-snug tracking-tight"
             style={{ textWrap: 'balance' }}
@@ -59,7 +58,40 @@ export const HeroCard: React.FC<HeroCardProps> = ({
             {title || 'প্রিমিয়াম অ্যাক্সেস পোর্টাল'}
           </h1>
         </div>
-      </div>
+      ) : (
+        <div className="relative h-40 sm:h-44 bg-[#070D1D]">
+          {!imgError ? (
+            <img
+              src={resolvedImageSrc}
+              alt={title || 'প্রিমিয়াম অ্যাক্সেস পোর্টাল ব্যানার'}
+              referrerPolicy="no-referrer"
+              onError={() => setImgError(true)}
+              className="w-full h-full object-cover"
+            />
+          ) : (
+            <div
+              className="w-full h-full flex items-center justify-center"
+              style={{
+                background:
+                  'radial-gradient(circle at 30% 30%, rgba(14, 165, 233, 0.35), transparent 60%), linear-gradient(135deg, #050811 0%, #0b1630 100%)',
+              }}
+            >
+              <ShieldCheck className="w-12 h-12 text-sky-400/60" />
+            </div>
+          )}
+
+          <div className="absolute inset-0 bg-gradient-to-t from-[#0B1120] via-[#0B1120]/55 to-transparent" />
+
+          <div className="absolute bottom-4 left-5 right-5">
+            <h1
+              className="text-xl sm:text-2xl font-bold text-white leading-snug tracking-tight"
+              style={{ textWrap: 'balance' }}
+            >
+              {title || 'প্রিমিয়াম অ্যাক্সেস পোর্টাল'}
+            </h1>
+          </div>
+        </div>
+      )}
 
       <div className="p-5 space-y-4">
         <p className="text-xs sm:text-sm text-slate-300 leading-relaxed">

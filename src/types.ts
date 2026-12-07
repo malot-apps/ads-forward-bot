@@ -22,6 +22,7 @@ export interface SetupStatus {
   monetag_secret_masked: string;
   require_postback_secret: boolean;
   encryption_key_env_configured: boolean;
+  session_secret_env_configured?: boolean;
   database_connected: boolean;
 }
 
@@ -51,6 +52,7 @@ export interface SystemSettings {
   miniapp_url: string;
   miniapp_title: string;
   miniapp_subtitle: string;
+  miniapp_banner_url?: string;
   monetag_zone_id: string;
   monetag_sdk_url: string;
   require_postback_secret: number;
@@ -62,9 +64,21 @@ export interface SystemSettings {
   bot_token_masked?: string;
   bot_token_source?: 'env' | 'encrypted_db' | 'none';
   owner_env_configured?: boolean;
+  monetag_zone_env_configured?: boolean;
   monetag_secret_set?: boolean;
+  monetag_secret_env_configured?: boolean;
   monetag_postback_secret_masked?: string;
+  miniapp_url_env_configured?: boolean;
   encryption_key_env_configured?: boolean;
+  session_secret_env_configured?: boolean;
+  env_admin_configured?: boolean;
+  storage_info?: {
+    data_dir: string;
+    uploads_dir: string;
+    db_path: string;
+    source: 'env' | 'render_disk' | 'local';
+    migrated_from_legacy: boolean;
+  };
   setup_completed?: number;
   setup_step?: number;
   tenant?: TenantInfo | null;

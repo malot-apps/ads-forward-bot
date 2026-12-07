@@ -1,5 +1,5 @@
 import { db, getSystemSettings, writeAuditLog } from './db.ts';
-import { decryptSecret } from './security.ts';
+import { decryptSecret, getEffectiveMiniAppUrl, getEffectiveOwnerId } from './security.ts';
 
 export interface InlineButtonItem {
   text: string;
@@ -217,8 +217,8 @@ export function startTelegramBotPolling(): void {
 
 async function handleBotMessage(chatId: number, fromUserId: number, text: string): Promise<void> {
   const settings = getSystemSettings();
-  const ownerId = String(settings.telegram_owner_id || process.env.TELEGRAM_OWNER_ID || '').trim();
-  const miniAppBase = String(settings.miniapp_url || process.env.MINIAPP_URL || '').trim();
+  const ownerId = getEffectiveOwnerId(settings);
+  const miniAppBase = getEffectiveMiniAppUrl(settings);
 
   if (text.startsWith('/start')) {
     const parts = text.split(' ');

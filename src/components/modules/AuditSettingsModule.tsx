@@ -192,15 +192,21 @@ export const AuditSettingsModule: React.FC<AuditSettingsModuleProps> = ({ onOpen
             />
           </div>
           <div>
-            <label className="block text-xs text-slate-400 mb-1.5">
-              Authorized Bot Owner Telegram User ID
-            </label>
+            <div className="flex items-center justify-between gap-2 mb-1.5">
+              <label className="block text-xs text-slate-400">
+                Authorized Bot Owner Telegram User ID
+              </label>
+              {settings?.owner_env_configured && (
+                <span className="text-[11px] font-medium text-amber-300">Managed via Render Env</span>
+              )}
+            </div>
             <input
               type="text"
               value={ownerId}
               onChange={(e) => setOwnerId(e.target.value)}
+              disabled={Boolean(settings?.owner_env_configured)}
               placeholder="e.g. 123456789"
-              className="w-full px-3 py-2 rounded-lg bg-[#070B16] border border-slate-800 text-sm text-white font-mono-tabular focus:outline-none focus:border-sky-400"
+              className="w-full px-3 py-2 rounded-lg bg-[#070B16] border border-slate-800 text-sm text-white font-mono-tabular focus:outline-none focus:border-sky-400 disabled:opacity-60 disabled:cursor-not-allowed"
             />
           </div>
         </div>
@@ -211,7 +217,7 @@ export const AuditSettingsModule: React.FC<AuditSettingsModuleProps> = ({ onOpen
             <div className="text-slate-400">Telegram Bot Token (Masked)</div>
             <div className="mt-1 font-mono-tabular text-slate-200">
               {settings?.bot_token_configured
-                ? `${settings.bot_token_masked} (${settings.bot_token_source === 'env' ? 'Env' : 'Encrypted DB'})`
+                ? `${settings.bot_token_masked} (${settings.bot_token_source === 'env' ? 'Render Env' : 'Encrypted DB'})`
                 : 'Not configured'}
             </div>
             {settings?.bot_username && (
@@ -219,13 +225,16 @@ export const AuditSettingsModule: React.FC<AuditSettingsModuleProps> = ({ onOpen
             )}
           </div>
           <div>
-            <div className="text-slate-400">Encryption At Rest</div>
+            <div className="text-slate-400">Encryption &amp; Session Secrets</div>
             <div className="mt-1 text-emerald-300">
               AES-256-GCM ({settings?.encryption_key_env_configured ? 'ENCRYPTION_KEY Env' : 'Instance Salt Key'})
             </div>
+            <div className={`mt-0.5 ${settings?.session_secret_env_configured ? 'text-emerald-300' : 'text-amber-300'}`}>
+              Session Signing ({settings?.session_secret_env_configured ? 'SESSION_SECRET Env' : 'Ephemeral Fallback'})
+            </div>
           </div>
           <div>
-            <div className="text-slate-400">Edition & Tenant Isolation</div>
+            <div className="text-slate-400">Edition &amp; Tenant Isolation</div>
             <div className="mt-1 text-slate-200">
               {settings?.tenant
                 ? `${settings.tenant.name} · Plan: ${settings.tenant.plan_tier.toUpperCase()} (Max ${settings.tenant.max_destinations} dest / ${settings.tenant.max_templates} templates)`
@@ -257,7 +266,7 @@ export const AuditSettingsModule: React.FC<AuditSettingsModuleProps> = ({ onOpen
           </div>
           {settings?.bot_token_source === 'env' ? (
             <p className="text-xs text-amber-300">
-              TELEGRAM_BOT_TOKEN is locked via server environment variables. Update .env to rotate it.
+              TELEGRAM_BOT_TOKEN is locked via server environment variables. Update Render Environment Variables to rotate it.
             </p>
           ) : (
             <>
@@ -277,7 +286,7 @@ export const AuditSettingsModule: React.FC<AuditSettingsModuleProps> = ({ onOpen
                 type="submit"
                 className="px-4 py-2 rounded-lg bg-sky-500/15 border border-sky-400/30 text-sky-300 text-xs font-medium hover:bg-sky-500/25 cursor-pointer"
               >
-                Verify & Rotate Bot Token
+                Verify &amp; Rotate Bot Token
               </button>
             </>
           )}
@@ -291,30 +300,38 @@ export const AuditSettingsModule: React.FC<AuditSettingsModuleProps> = ({ onOpen
             <ShieldCheck className="w-4 h-4 text-sky-400" />
             <h3 className="text-sm font-semibold text-white">Rotate Admin Owner Password</h3>
           </div>
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-            <input
-              type="password"
-              value={currentPassword}
-              onChange={(e) => setCurrentPassword(e.target.value)}
-              placeholder="Current password"
-              className="w-full px-3 py-2 rounded-lg bg-[#070B16] border border-slate-800 text-sm text-white focus:outline-none focus:border-sky-400"
-              required
-            />
-            <input
-              type="password"
-              value={newPassword}
-              onChange={(e) => setNewPassword(e.target.value)}
-              placeholder="New password (min 8 chars)"
-              className="w-full px-3 py-2 rounded-lg bg-[#070B16] border border-slate-800 text-sm text-white focus:outline-none focus:border-sky-400"
-              required
-            />
-          </div>
-          <button
-            type="submit"
-            className="px-4 py-2 rounded-lg bg-sky-500/15 border border-sky-400/30 text-sky-300 text-xs font-medium hover:bg-sky-500/25 cursor-pointer"
-          >
-            Update Owner Password
-          </button>
+          {settings?.env_admin_configured ? (
+            <p className="text-xs text-amber-300">
+              ADMIN_USERNAME &amp; ADMIN_PASSWORD are locked via server environment variables. Update Render Environment Variables to rotate them.
+            </p>
+          ) : (
+            <>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <input
+                  type="password"
+                  value={currentPassword}
+                  onChange={(e) => setCurrentPassword(e.target.value)}
+                  placeholder="Current password"
+                  className="w-full px-3 py-2 rounded-lg bg-[#070B16] border border-slate-800 text-sm text-white focus:outline-none focus:border-sky-400"
+                  required
+                />
+                <input
+                  type="password"
+                  value={newPassword}
+                  onChange={(e) => setNewPassword(e.target.value)}
+                  placeholder="New password (min 8 chars)"
+                  className="w-full px-3 py-2 rounded-lg bg-[#070B16] border border-slate-800 text-sm text-white focus:outline-none focus:border-sky-400"
+                  required
+                />
+              </div>
+              <button
+                type="submit"
+                className="px-4 py-2 rounded-lg bg-sky-500/15 border border-sky-400/30 text-sky-300 text-xs font-medium hover:bg-sky-500/25 cursor-pointer"
+              >
+                Update Owner Password
+              </button>
+            </>
+          )}
         </form>
       </div>
 

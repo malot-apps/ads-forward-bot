@@ -15,17 +15,36 @@ export function isEncryptionKeyEnvConfigured(): boolean {
   return Boolean(process.env.ENCRYPTION_KEY && process.env.ENCRYPTION_KEY.trim().length >= 16);
 }
 
+function getInstanceSaltEncryptionKeyBytes(): Buffer {
+  const row = db.prepare('SELECT instance_key_salt FROM system_settings WHERE id = 1').get() as
+    | { instance_key_salt?: string }
+    | undefined;
+  const salt = row?.instance_key_salt || 'telepulse-local-install';
+  return crypto.scryptSync(`telepulse:${salt}`, 'telepulse-at-rest-v1', 32);
+}
+
 function getEncryptionKeyBytes(): Buffer {
   const envKey = (process.env.ENCRYPTION_KEY || '').trim();
   if (envKey.length >= 16) {
     return crypto.createHash('sha256').update(envKey).digest();
   }
   // Preview/local fallback bound to installation salt in DB when ENCRYPTION_KEY env var is not yet set
-  const row = db.prepare('SELECT instance_key_salt FROM system_settings WHERE id = 1').get() as
-    | { instance_key_salt?: string }
-    | undefined;
-  const salt = row?.instance_key_salt || 'telepulse-local-install';
-  return crypto.scryptSync(`telepulse:${salt}`, 'telepulse-at-rest-v1', 32);
+  return getInstanceSaltEncryptionKeyBytes();
+}
+
+function decryptWithKeyBytes(parts: string[], key: Buffer): string | null {
+  try {
+    const [, , ivB64, tagB64, dataB64] = parts;
+    const iv = Buffer.from(ivB64, 'base64url');
+    const tag = Buffer.from(tagB64, 'base64url');
+    const ciphertext = Buffer.from(dataB64, 'base64url');
+    const decipher = crypto.createDecipheriv('aes-256-gcm', key, iv);
+    decipher.setAuthTag(tag);
+    const decrypted = Buffer.concat([decipher.update(ciphertext), decipher.final()]);
+    return decrypted.toString('utf8');
+  } catch {
+    return null;
+  }
 }
 
 export function encryptSecret(plaintext: string): string {
@@ -46,19 +65,16 @@ export function decryptSecret(stored: string): string {
   }
   const parts = stored.split(':');
   if (parts.length !== 5) return '';
-  try {
-    const [, , ivB64, tagB64, dataB64] = parts;
-    const key = getEncryptionKeyBytes();
-    const iv = Buffer.from(ivB64, 'base64url');
-    const tag = Buffer.from(tagB64, 'base64url');
-    const ciphertext = Buffer.from(dataB64, 'base64url');
-    const decipher = crypto.createDecipheriv('aes-256-gcm', key, iv);
-    decipher.setAuthTag(tag);
-    const decrypted = Buffer.concat([decipher.update(ciphertext), decipher.final()]);
-    return decrypted.toString('utf8');
-  } catch {
-    return '';
+
+  const primary = decryptWithKeyBytes(parts, getEncryptionKeyBytes());
+  if (primary !== null) return primary;
+
+  // Backward compatibility: if ENCRYPTION_KEY was added after initial DB setup, fall back to persisted instance_key_salt
+  if (isEncryptionKeyEnvConfigured()) {
+    const legacy = decryptWithKeyBytes(parts, getInstanceSaltEncryptionKeyBytes());
+    if (legacy !== null) return legacy;
   }
+  return '';
 }
 
 export function maskSecret(secret: string, visiblePrefix = 6, visibleSuffix = 4): string {
@@ -271,6 +287,58 @@ export function isValidHttpUrl(input: string, allowRelativeAssets = false): bool
   }
 }
 
+export const SAFE_UPLOAD_FILENAME_REGEX = /^[a-zA-Z0-9._-]+\.(jpg|jpeg|png|webp)$/;
+
+export function isValidBannerImageValue(input: string): boolean {
+  const clean = input.trim();
+  if (!clean || clean === 'none') return true;
+  if (clean.startsWith('/src/assets/') && !clean.includes('..')) return true;
+  if (clean.startsWith('/api/uploads/')) {
+    const file = clean.slice('/api/uploads/'.length);
+    return SAFE_UPLOAD_FILENAME_REGEX.test(file);
+  }
+  if (clean.startsWith('/uploads/')) {
+    const file = clean.slice('/uploads/'.length);
+    return SAFE_UPLOAD_FILENAME_REGEX.test(file);
+  }
+  return isValidHttpUrl(clean, false);
+}
+
+export function detectImageFormatFromBuffer(
+  buf: Buffer
+): { ext: 'jpg' | 'png' | 'webp'; mime: string } | null {
+  if (!buf || buf.length < 12) return null;
+
+  // JPEG: FF D8 FF
+  if (buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) {
+    return { ext: 'jpg', mime: 'image/jpeg' };
+  }
+
+  // PNG: 89 50 4E 47 0D 0A 1A 0A
+  if (
+    buf[0] === 0x89 &&
+    buf[1] === 0x50 &&
+    buf[2] === 0x4e &&
+    buf[3] === 0x47 &&
+    buf[4] === 0x0d &&
+    buf[5] === 0x0a &&
+    buf[6] === 0x1a &&
+    buf[7] === 0x0a
+  ) {
+    return { ext: 'png', mime: 'image/png' };
+  }
+
+  // WebP: RIFF....WEBP
+  if (
+    buf.subarray(0, 4).toString('ascii') === 'RIFF' &&
+    buf.subarray(8, 12).toString('ascii') === 'WEBP'
+  ) {
+    return { ext: 'webp', mime: 'image/webp' };
+  }
+
+  return null;
+}
+
 export interface TelegramInitUser {
   id: string;
   username: string;
@@ -279,6 +347,22 @@ export interface TelegramInitUser {
   language_code: string;
   start_param?: string;
   is_preview_sandbox?: boolean;
+}
+
+export function isSessionSecretEnvConfigured(): boolean {
+  return Boolean(process.env.SESSION_SECRET && process.env.SESSION_SECRET.trim().length >= 16);
+}
+
+export function getEffectiveOwnerId(settings: Record<string, unknown>): string {
+  const envOwner = (process.env.TELEGRAM_OWNER_ID || '').trim();
+  if (envOwner) return envOwner;
+  return String(settings?.telegram_owner_id || '').trim();
+}
+
+export function getEffectiveMonetagZoneId(settings: Record<string, unknown>): string {
+  const envZone = (process.env.MONETAG_ZONE_ID || '').trim();
+  if (envZone) return envZone;
+  return String(settings?.monetag_zone_id || '').trim();
 }
 
 export function getEffectiveMonetagSecret(settings: Record<string, unknown>): string {
@@ -290,6 +374,15 @@ export function getEffectiveMonetagSecret(settings: Record<string, unknown>): st
     if (dec) return dec;
   }
   return String(settings?.monetag_postback_secret || '').trim();
+}
+
+export function getEffectiveMiniAppUrl(settings: Record<string, unknown>): string {
+  const envMiniApp = (process.env.MINIAPP_URL || '').trim();
+  if (envMiniApp) return envMiniApp;
+  const dbMiniApp = String(settings?.miniapp_url || '').trim();
+  if (dbMiniApp) return dbMiniApp;
+  const appUrl = (process.env.APP_URL || '').trim().replace(/\/+$/, '');
+  return appUrl ? `${appUrl}/miniapp` : '';
 }
 
 export function verifyTelegramInitData(initData: string): {

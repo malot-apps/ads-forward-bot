@@ -13,6 +13,8 @@ export const MonetagModule: React.FC = () => {
   const [requireSecret, setRequireSecret] = useState(true);
   const [copied, setCopied] = useState(false);
 
+  const [zoneEnvConfigured, setZoneEnvConfigured] = useState(false);
+  const [secretEnvConfigured, setSecretEnvConfigured] = useState(false);
   const [testYmid, setTestYmid] = useState('');
   const [testRewardType, setTestRewardType] = useState<'valued' | 'not_valued'>('valued');
   const [saving, setSaving] = useState(false);
@@ -26,6 +28,8 @@ export const MonetagModule: React.FC = () => {
       setSecretMasked(s.monetag_postback_secret_masked || '');
       setSecretSet(Boolean(s.monetag_secret_set));
       setRequireSecret(s.require_postback_secret === 1);
+      setZoneEnvConfigured(Boolean(s.monetag_zone_env_configured));
+      setSecretEnvConfigured(Boolean(s.monetag_secret_env_configured));
     } catch (err) {
       setFeedback({ type: 'err', text: err instanceof Error ? err.message : 'Failed to load Monetag config' });
     }
@@ -162,13 +166,19 @@ export const MonetagModule: React.FC = () => {
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
               <div>
-                <label className="block text-xs text-slate-400 mb-1.5">Monetag Zone ID</label>
+                <div className="flex items-center justify-between gap-2 mb-1.5">
+                  <label className="block text-xs text-slate-400">Monetag Zone ID</label>
+                  {zoneEnvConfigured && (
+                    <span className="text-[11px] font-medium text-amber-300">Managed via Render Env</span>
+                  )}
+                </div>
                 <input
                   type="text"
                   value={zoneId}
                   onChange={(e) => setZoneId(e.target.value)}
+                  disabled={zoneEnvConfigured}
                   placeholder="e.g. 8912345"
-                  className="w-full px-3 py-2 rounded-lg bg-[#070B16] border border-slate-800 text-sm text-white font-mono-tabular focus:outline-none focus:border-sky-400"
+                  className="w-full px-3 py-2 rounded-lg bg-[#070B16] border border-slate-800 text-sm text-white font-mono-tabular focus:outline-none focus:border-sky-400 disabled:opacity-60 disabled:cursor-not-allowed"
                 />
               </div>
               <div>
@@ -237,35 +247,43 @@ export const MonetagModule: React.FC = () => {
                 <h3 className="text-sm font-semibold text-white">Rotate Encrypted Postback Secret</h3>
               </div>
               <span className="text-xs font-mono-tabular text-slate-400">
-                {secretSet ? `Saved: ${secretMasked}` : 'Not configured'}
+                {secretSet
+                  ? `Saved: ${secretMasked}${secretEnvConfigured ? ' (Render Env)' : ''}`
+                  : 'Not configured'}
               </span>
             </div>
 
-            <div className="flex flex-col sm:flex-row gap-3">
-              <input
-                type="password"
-                value={newPostbackSecret}
-                onChange={(e) => setNewPostbackSecret(e.target.value)}
-                placeholder="Enter custom secret (min 8 chars)"
-                className="flex-1 px-3 py-2 rounded-lg bg-[#070B16] border border-slate-800 text-sm text-white font-mono-tabular focus:outline-none focus:border-sky-400"
-              />
-              <button
-                type="button"
-                disabled={saving || newPostbackSecret.trim().length < 8}
-                onClick={() => void handleRotateSecret(false)}
-                className="px-4 py-2 rounded-lg bg-sky-500/15 border border-sky-400/30 text-sky-300 text-xs font-medium hover:bg-sky-500/25 disabled:opacity-40 cursor-pointer"
-              >
-                Set Custom Secret
-              </button>
-              <button
-                type="button"
-                disabled={saving}
-                onClick={() => void handleRotateSecret(true)}
-                className="px-4 py-2 rounded-lg bg-emerald-500/15 border border-emerald-400/30 text-emerald-300 text-xs font-medium hover:bg-emerald-500/25 cursor-pointer"
-              >
-                Auto-Generate Secret
-              </button>
-            </div>
+            {secretEnvConfigured ? (
+              <p className="text-xs text-amber-300">
+                MONETAG_POSTBACK_SECRET is locked via server environment variables. Update Render Environment Variables to rotate it.
+              </p>
+            ) : (
+              <div className="flex flex-col sm:flex-row gap-3">
+                <input
+                  type="password"
+                  value={newPostbackSecret}
+                  onChange={(e) => setNewPostbackSecret(e.target.value)}
+                  placeholder="Enter custom secret (min 8 chars)"
+                  className="flex-1 px-3 py-2 rounded-lg bg-[#070B16] border border-slate-800 text-sm text-white font-mono-tabular focus:outline-none focus:border-sky-400"
+                />
+                <button
+                  type="button"
+                  disabled={saving || newPostbackSecret.trim().length < 8}
+                  onClick={() => void handleRotateSecret(false)}
+                  className="px-4 py-2 rounded-lg bg-sky-500/15 border border-sky-400/30 text-sky-300 text-xs font-medium hover:bg-sky-500/25 disabled:opacity-40 cursor-pointer"
+                >
+                  Set Custom Secret
+                </button>
+                <button
+                  type="button"
+                  disabled={saving}
+                  onClick={() => void handleRotateSecret(true)}
+                  className="px-4 py-2 rounded-lg bg-emerald-500/15 border border-emerald-400/30 text-emerald-300 text-xs font-medium hover:bg-emerald-500/25 cursor-pointer"
+                >
+                  Auto-Generate Secret
+                </button>
+              </div>
+            )}
           </div>
         </div>
 

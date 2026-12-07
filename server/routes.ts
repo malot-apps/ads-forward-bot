@@ -1,20 +1,29 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
 import express, { type NextFunction, type Request, type Response } from 'express';
-import { db, getSystemSettings, writeAuditLog } from './db.ts';
+import { db, getStorageInfo, getSystemSettings, UPLOADS_DIR, writeAuditLog } from './db.ts';
 import {
   createAdminSession,
   createMiniAppPreviewToken,
+  detectImageFormatFromBuffer,
   encryptSecret,
   getAuthStatus,
   getClientIp,
+  getEffectiveMiniAppUrl,
   getEffectiveMonetagSecret,
+  getEffectiveMonetagZoneId,
+  getEffectiveOwnerId,
   hashPassword,
   isEncryptionKeyEnvConfigured,
   isEnvAdminConfigured,
+  isSessionSecretEnvConfigured,
+  isValidBannerImageValue,
   isValidHttpUrl,
   maskSecret,
   rateLimit,
   requireAdminAuth,
+  SAFE_UPLOAD_FILENAME_REGEX,
   safeTimingEqual,
   sha256,
   verifyAdminCredentials,
@@ -298,13 +307,68 @@ function resolveAccessLinkForVisitor(visitor: Record<string, unknown>): {
 export function createApiRouter(): express.Router {
   const router = express.Router();
 
+  const MAX_BANNER_IMAGE_BYTES = 5 * 1024 * 1024;
+  const MIME_BY_EXT: Record<string, string> = {
+    jpg: 'image/jpeg',
+    jpeg: 'image/jpeg',
+    png: 'image/png',
+    webp: 'image/webp',
+  };
+
+  function deleteManagedUploadIfUnused(bannerUrl: string): void {
+    const clean = String(bannerUrl || '').trim();
+    if (!clean.startsWith('/api/uploads/')) return;
+    const filename = clean.slice('/api/uploads/'.length);
+    if (!SAFE_UPLOAD_FILENAME_REGEX.test(filename)) return;
+    const resolvedUploadsRoot = path.resolve(UPLOADS_DIR);
+    const resolvedTarget = path.resolve(resolvedUploadsRoot, filename);
+    if (!resolvedTarget.startsWith(resolvedUploadsRoot + path.sep)) return;
+    try {
+      if (fs.existsSync(resolvedTarget) && fs.statSync(resolvedTarget).isFile()) {
+        fs.unlinkSync(resolvedTarget);
+      }
+    } catch {
+      // Non-fatal cleanup
+    }
+  }
+
+  // ---------------- PERSISTENT UPLOADED MEDIA ----------------
+  router.get('/uploads/:filename', (req: Request, res: Response) => {
+    const filename = String(req.params.filename || '').trim();
+    if (!SAFE_UPLOAD_FILENAME_REGEX.test(filename)) {
+      res.status(400).json({ error: 'Invalid image filename.' });
+      return;
+    }
+    const resolvedUploadsRoot = path.resolve(UPLOADS_DIR);
+    const resolvedFile = path.resolve(resolvedUploadsRoot, filename);
+    if (!resolvedFile.startsWith(resolvedUploadsRoot + path.sep)) {
+      res.status(403).json({ error: 'Access denied.' });
+      return;
+    }
+    if (!fs.existsSync(resolvedFile) || !fs.statSync(resolvedFile).isFile()) {
+      res.status(404).json({ error: 'Image not found.' });
+      return;
+    }
+    const ext = path.extname(filename).slice(1).toLowerCase();
+    res.setHeader('Content-Type', MIME_BY_EXT[ext] || 'application/octet-stream');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+    res.sendFile(resolvedFile);
+  });
+
   // ---------------- HEALTH CHECK ----------------
   router.get('/health', (_req: Request, res: Response) => {
     const settings = getSystemSettings();
     const row = db.prepare('SELECT 1 as ok').get() as { ok: number } | undefined;
+    const storage = getStorageInfo();
     res.json({
       status: 'ok',
       database: row?.ok === 1 ? 'connected' : 'error',
+      storage: {
+        data_dir: storage.data_dir,
+        source: storage.source,
+        migrated_from_legacy: storage.migrated_from_legacy,
+      },
       scheduler_enabled: Number(settings.scheduler_enabled) === 1,
       bot_configured: Boolean(getBotToken()),
       timestamp: new Date().toISOString(),
@@ -410,7 +474,8 @@ export function createApiRouter(): express.Router {
     const settings = getSystemSettings();
     const botToken = getBotToken();
     const monetagSecret = getEffectiveMonetagSecret(settings);
-    const ownerId = String(settings?.telegram_owner_id || process.env.TELEGRAM_OWNER_ID || '').trim();
+    const ownerId = getEffectiveOwnerId(settings);
+    const zoneId = getEffectiveMonetagZoneId(settings);
 
     res.json({
       setup_completed: Boolean(Number(settings?.setup_completed || 0) === 1),
@@ -423,11 +488,12 @@ export function createApiRouter(): express.Router {
       bot_token_masked: botToken ? maskSecret(botToken, 6, 4) : '',
       owner_id: ownerId,
       owner_verified: /^\d{5,20}$/.test(ownerId),
-      monetag_zone_id: String(settings?.monetag_zone_id || process.env.MONETAG_ZONE_ID || ''),
+      monetag_zone_id: zoneId,
       monetag_secret_set: Boolean(monetagSecret),
       monetag_secret_masked: monetagSecret ? maskSecret(monetagSecret, 4, 4) : '',
       require_postback_secret: Number(settings?.require_postback_secret || 0) === 1,
       encryption_key_env_configured: isEncryptionKeyEnvConfigured(),
+      session_secret_env_configured: isSessionSecretEnvConfigured(),
       database_connected: true,
     });
   });
@@ -487,7 +553,8 @@ export function createApiRouter(): express.Router {
 
   router.post('/setup/validate-owner', requireAdminAuth, async (req: AuthenticatedRequest, res: Response) => {
     const { owner_id, send_test_ping } = req.body as { owner_id?: string; send_test_ping?: boolean };
-    const cleanOwnerId = String(owner_id || '').trim();
+    const envOwner = (process.env.TELEGRAM_OWNER_ID || '').trim();
+    const cleanOwnerId = envOwner || String(owner_id || '').trim();
 
     if (!/^\d{5,20}$/.test(cleanOwnerId)) {
       res.status(400).json({
@@ -518,11 +585,19 @@ export function createApiRouter(): express.Router {
       }
     }
 
-    db.prepare(`
-      UPDATE system_settings
-      SET telegram_owner_id = ?, setup_step = MAX(setup_step, 4), updated_at = datetime('now')
-      WHERE id = 1
-    `).run(cleanOwnerId);
+    if (!envOwner) {
+      db.prepare(`
+        UPDATE system_settings
+        SET telegram_owner_id = ?, setup_step = MAX(setup_step, 4), updated_at = datetime('now')
+        WHERE id = 1
+      `).run(cleanOwnerId);
+    } else {
+      db.prepare(`
+        UPDATE system_settings
+        SET setup_step = MAX(setup_step, 4), updated_at = datetime('now')
+        WHERE id = 1
+      `).run();
+    }
 
     writeAuditLog(
       req.adminUser || 'admin',
@@ -554,7 +629,10 @@ export function createApiRouter(): express.Router {
       generate_secret?: boolean;
     };
 
-    const cleanZone = String(monetag_zone_id || '').trim();
+    const envZone = (process.env.MONETAG_ZONE_ID || '').trim();
+    const envSecret = (process.env.MONETAG_POSTBACK_SECRET || '').trim();
+
+    const cleanZone = envZone || String(monetag_zone_id || '').trim();
     if (!/^\d{4,15}$/.test(cleanZone)) {
       res.status(400).json({
         error: 'সঠিক Monetag Zone ID দিন (শুধুমাত্র সংখ্যা, যেমন: 8912345)।',
@@ -564,7 +642,9 @@ export function createApiRouter(): express.Router {
 
     const currentSettings = getSystemSettings();
     let finalSecret = '';
-    if (generate_secret) {
+    if (envSecret) {
+      finalSecret = envSecret;
+    } else if (generate_secret) {
       finalSecret = crypto.randomBytes(20).toString('hex');
     } else if (monetag_postback_secret && String(monetag_postback_secret).trim()) {
       finalSecret = String(monetag_postback_secret).trim();
@@ -579,7 +659,11 @@ export function createApiRouter(): express.Router {
       return;
     }
 
-    const encSecret = finalSecret ? encryptSecret(finalSecret) : '';
+    const encSecret = envSecret
+      ? String(currentSettings.monetag_postback_secret_enc || '')
+      : finalSecret
+      ? encryptSecret(finalSecret)
+      : '';
     db.prepare(`
       UPDATE system_settings
       SET monetag_zone_id = ?,
@@ -589,7 +673,11 @@ export function createApiRouter(): express.Router {
           setup_step = MAX(setup_step, 5),
           updated_at = datetime('now')
       WHERE id = 1
-    `).run(cleanZone, encSecret, require_postback_secret ? 1 : 0);
+    `).run(
+      envZone ? String(currentSettings.monetag_zone_id || '') : cleanZone,
+      encSecret,
+      require_postback_secret ? 1 : 0
+    );
 
     writeAuditLog(req.adminUser || 'admin', 'setup_monetag_saved', 'system_settings', '1', { zone_id: cleanZone }, getClientIp(req));
 
@@ -599,7 +687,7 @@ export function createApiRouter(): express.Router {
       monetag_secret_set: Boolean(finalSecret),
       monetag_secret_masked: finalSecret ? maskSecret(finalSecret, 4, 4) : '',
       // Returned once immediately upon creation/rotation so user can paste it into Monetag dashboard
-      generated_secret_once: generate_secret ? finalSecret : undefined,
+      generated_secret_once: !envSecret && generate_secret ? finalSecret : undefined,
     });
   });
 
@@ -607,8 +695,8 @@ export function createApiRouter(): express.Router {
     const auth = getAuthStatus();
     const settings = getSystemSettings();
     const botToken = getBotToken();
-    const ownerId = String(settings?.telegram_owner_id || process.env.TELEGRAM_OWNER_ID || '').trim();
-    const zoneId = String(settings?.monetag_zone_id || process.env.MONETAG_ZONE_ID || '').trim();
+    const ownerId = getEffectiveOwnerId(settings);
+    const zoneId = getEffectiveMonetagZoneId(settings);
 
     if (!auth.admin_claimed) {
       res.status(400).json({ error: 'প্রথমে অ্যাডমিন অ্যাকাউন্ট তৈরি করুন।' });
@@ -1072,7 +1160,7 @@ export function createApiRouter(): express.Router {
     }
 
     const settings = getSystemSettings();
-    const miniAppBase = String(settings.miniapp_url || process.env.MINIAPP_URL || '').trim();
+    const miniAppBase = getEffectiveMiniAppUrl(settings);
     const accessUrl = miniAppBase
       ? `${miniAppBase}${miniAppBase.includes('?') ? '&' : '?'}dest=${destinationId}`
       : '';
@@ -1248,6 +1336,9 @@ export function createApiRouter(): express.Router {
     const s = getSystemSettings();
     const botToken = getBotToken();
     const monetagSecret = getEffectiveMonetagSecret(s);
+    const effectiveOwnerId = getEffectiveOwnerId(s);
+    const effectiveZoneId = getEffectiveMonetagZoneId(s);
+    const effectiveMiniAppUrl = getEffectiveMiniAppUrl(s);
     const {
       telegram_bot_token_enc: _tEnc,
       monetag_postback_secret: _mPlain,
@@ -1258,17 +1349,26 @@ export function createApiRouter(): express.Router {
 
     return {
       ...safeFields,
+      telegram_owner_id: effectiveOwnerId,
+      monetag_zone_id: effectiveZoneId,
+      miniapp_url: effectiveMiniAppUrl,
       bot_token_configured: Boolean(botToken),
       bot_token_masked: botToken ? maskSecret(botToken, 6, 4) : '',
-      bot_token_source: process.env.TELEGRAM_BOT_TOKEN
+      bot_token_source: (process.env.TELEGRAM_BOT_TOKEN || '').trim()
         ? 'env'
         : s.telegram_bot_token_enc
         ? 'encrypted_db'
         : 'none',
-      owner_env_configured: Boolean(process.env.TELEGRAM_OWNER_ID),
+      owner_env_configured: Boolean((process.env.TELEGRAM_OWNER_ID || '').trim()),
+      monetag_zone_env_configured: Boolean((process.env.MONETAG_ZONE_ID || '').trim()),
       monetag_secret_set: Boolean(monetagSecret),
+      monetag_secret_env_configured: Boolean((process.env.MONETAG_POSTBACK_SECRET || '').trim()),
       monetag_postback_secret_masked: monetagSecret ? maskSecret(monetagSecret, 4, 4) : '',
+      miniapp_url_env_configured: Boolean((process.env.MINIAPP_URL || '').trim()),
       encryption_key_env_configured: isEncryptionKeyEnvConfigured(),
+      session_secret_env_configured: isSessionSecretEnvConfigured(),
+      env_admin_configured: isEnvAdminConfigured(),
+      storage_info: getStorageInfo(),
       tenant: getTenantContext(DEFAULT_TENANT_ID),
     };
   }
@@ -1277,14 +1377,114 @@ export function createApiRouter(): express.Router {
     res.json(serializeSafeSettings());
   });
 
+  router.post(
+    '/miniapp/banner/upload',
+    requireAdminAuth,
+    rateLimit('miniapp_banner_upload', 30, 60 * 1000),
+    (req: AuthenticatedRequest, res: Response) => {
+      const { data_url, data_base64 } = req.body as {
+        filename?: string;
+        data_url?: string;
+        data_base64?: string;
+      };
+
+      let rawBase64 = '';
+      if (typeof data_url === 'string' && data_url.trim()) {
+        const match = /^data:image\/(png|jpeg|jpg|webp);base64,([A-Za-z0-9+/=\s]+)$/i.exec(data_url.trim());
+        if (!match) {
+          res.status(400).json({ error: 'Only JPG, JPEG, PNG and WebP image uploads are supported.' });
+          return;
+        }
+        rawBase64 = match[2].replace(/\s+/g, '');
+      } else if (typeof data_base64 === 'string' && data_base64.trim()) {
+        rawBase64 = data_base64.trim().replace(/\s+/g, '');
+      } else {
+        res.status(400).json({ error: 'Image payload is required.' });
+        return;
+      }
+
+      if (!/^[A-Za-z0-9+/=]+$/.test(rawBase64)) {
+        res.status(400).json({ error: 'Invalid base64 image data.' });
+        return;
+      }
+
+      const buffer = Buffer.from(rawBase64, 'base64');
+      if (buffer.length === 0 || buffer.length > MAX_BANNER_IMAGE_BYTES) {
+        res.status(400).json({ error: 'Image size must be between 1 byte and 5 MB.' });
+        return;
+      }
+
+      const detected = detectImageFormatFromBuffer(buffer);
+      if (!detected) {
+        res.status(400).json({
+          error: 'Unsupported or invalid image file. Only valid JPG, JPEG, PNG and WebP images are allowed.',
+        });
+        return;
+      }
+
+      const safeFilename = `miniapp-banner-${Date.now()}-${crypto.randomBytes(6).toString('hex')}.${detected.ext}`;
+      const resolvedUploadsRoot = path.resolve(UPLOADS_DIR);
+      const resolvedDest = path.resolve(resolvedUploadsRoot, safeFilename);
+      if (!resolvedDest.startsWith(resolvedUploadsRoot + path.sep)) {
+        res.status(403).json({ error: 'Invalid upload path.' });
+        return;
+      }
+
+      const current = getSystemSettings();
+      const previousBanner = String(current.miniapp_banner_url || '');
+
+      const tmpDest = `${resolvedDest}.uploading-${process.pid}`;
+      fs.writeFileSync(tmpDest, buffer);
+      fs.renameSync(tmpDest, resolvedDest);
+
+      const nextBannerUrl = `/api/uploads/${safeFilename}`;
+      db.prepare("UPDATE system_settings SET miniapp_banner_url = ?, updated_at = datetime('now') WHERE id = 1").run(
+        nextBannerUrl
+      );
+
+      if (previousBanner && previousBanner !== nextBannerUrl) {
+        deleteManagedUploadIfUnused(previousBanner);
+      }
+
+      writeAuditLog(
+        req.adminUser || 'admin',
+        'miniapp_banner_uploaded',
+        'system_settings',
+        '1',
+        { banner_url: nextBannerUrl, bytes: buffer.length, mime: detected.mime },
+        getClientIp(req)
+      );
+
+      res.status(201).json({
+        ok: true,
+        banner_url: nextBannerUrl,
+        settings: serializeSafeSettings(),
+      });
+    }
+  );
+
   router.put('/settings', requireAdminAuth, (req: AuthenticatedRequest, res: Response) => {
     const b = req.body as Record<string, unknown>;
     const current = getSystemSettings();
 
-    const miniappUrl = String(b.miniapp_url ?? current.miniapp_url ?? '').trim();
+    const envOwner = (process.env.TELEGRAM_OWNER_ID || '').trim();
+    const envZone = (process.env.MONETAG_ZONE_ID || '').trim();
+    const envMiniApp = (process.env.MINIAPP_URL || '').trim();
+    const envMonetagSecret = (process.env.MONETAG_POSTBACK_SECRET || '').trim();
+
+    const miniappUrl = envMiniApp
+      ? String(current.miniapp_url ?? '').trim()
+      : String(b.miniapp_url ?? current.miniapp_url ?? '').trim();
+    const miniappBannerUrl = String(b.miniapp_banner_url ?? current.miniapp_banner_url ?? '').trim();
     const globalAccessUrl = String(b.global_access_url ?? current.global_access_url ?? '').trim();
     if (miniappUrl && !isValidHttpUrl(miniappUrl)) {
       res.status(400).json({ error: 'Mini App URL must be a valid public HTTP/HTTPS URL.' });
+      return;
+    }
+    if (!isValidBannerImageValue(miniappBannerUrl)) {
+      res.status(400).json({
+        error: 'Mini App banner image must be a valid public HTTP/HTTPS URL, an uploaded image, or empty/none.',
+      });
       return;
     }
     if (globalAccessUrl && !isValidHttpUrl(globalAccessUrl)) {
@@ -1292,11 +1492,17 @@ export function createApiRouter(): express.Router {
       return;
     }
 
-    const ownerId = String(b.telegram_owner_id ?? current.telegram_owner_id ?? '').trim();
+    const ownerId = envOwner
+      ? String(current.telegram_owner_id ?? '').trim()
+      : String(b.telegram_owner_id ?? current.telegram_owner_id ?? '').trim();
     if (ownerId && !/^\d{5,20}$/.test(ownerId)) {
       res.status(400).json({ error: 'Telegram Owner ID must be numeric (5-20 digits).' });
       return;
     }
+
+    const zoneId = envZone
+      ? String(current.monetag_zone_id ?? '').trim()
+      : String(b.monetag_zone_id ?? current.monetag_zone_id ?? '').trim();
 
     const intervalMins = Math.max(1, Number(b.global_posting_interval_minutes ?? current.global_posting_interval_minutes ?? 60));
     const deleteMins = Math.max(0, Number(b.global_delete_after_minutes ?? current.global_delete_after_minutes ?? 300));
@@ -1304,13 +1510,15 @@ export function createApiRouter(): express.Router {
 
     let nextSecretEnc = String(current.monetag_postback_secret_enc || '');
     const incomingSecret = typeof b.monetag_postback_secret === 'string' ? b.monetag_postback_secret.trim() : '';
-    if (incomingSecret) {
+    if (incomingSecret && !envMonetagSecret) {
       if (incomingSecret.length < 8) {
         res.status(400).json({ error: 'Monetag Postback Secret must be at least 8 characters.' });
         return;
       }
       nextSecretEnc = encryptSecret(incomingSecret);
     }
+
+    const previousBanner = String(current.miniapp_banner_url || '');
 
     db.prepare(`
       UPDATE system_settings
@@ -1321,6 +1529,7 @@ export function createApiRouter(): express.Router {
           miniapp_url = ?,
           miniapp_title = ?,
           miniapp_subtitle = ?,
+          miniapp_banner_url = ?,
           monetag_zone_id = ?,
           monetag_sdk_url = ?,
           monetag_postback_secret = '',
@@ -1340,7 +1549,8 @@ export function createApiRouter(): express.Router {
       miniappUrl,
       String(b.miniapp_title ?? current.miniapp_title ?? ''),
       String(b.miniapp_subtitle ?? current.miniapp_subtitle ?? ''),
-      String(b.monetag_zone_id ?? current.monetag_zone_id ?? '').trim(),
+      miniappBannerUrl,
+      zoneId,
       String(b.monetag_sdk_url ?? current.monetag_sdk_url ?? '//libtl.com/sdk.js').trim(),
       nextSecretEnc,
       b.require_postback_secret !== undefined ? (b.require_postback_secret ? 1 : 0) : Number(current.require_postback_secret),
@@ -1350,12 +1560,16 @@ export function createApiRouter(): express.Router {
       b.require_init_data_in_prod !== undefined ? (b.require_init_data_in_prod ? 1 : 0) : Number(current.require_init_data_in_prod)
     );
 
+    if (previousBanner && previousBanner !== miniappBannerUrl) {
+      deleteManagedUploadIfUnused(previousBanner);
+    }
+
     writeAuditLog(req.adminUser || 'admin', 'settings_updated', 'system_settings', '1', {}, getClientIp(req));
     res.json(serializeSafeSettings());
   });
 
   router.post('/settings/rotate-bot-token', requireAdminAuth, async (req: AuthenticatedRequest, res: Response) => {
-    if (process.env.TELEGRAM_BOT_TOKEN) {
+    if ((process.env.TELEGRAM_BOT_TOKEN || '').trim()) {
       res.status(409).json({ error: 'Bot token is locked to server environment variable TELEGRAM_BOT_TOKEN.' });
       return;
     }
@@ -1382,6 +1596,10 @@ export function createApiRouter(): express.Router {
   });
 
   router.post('/settings/rotate-monetag-secret', requireAdminAuth, (req: AuthenticatedRequest, res: Response) => {
+    if ((process.env.MONETAG_POSTBACK_SECRET || '').trim()) {
+      res.status(409).json({ error: 'Monetag Postback Secret is locked to server environment variable MONETAG_POSTBACK_SECRET.' });
+      return;
+    }
     const { monetag_postback_secret, generate_random = false } = req.body as {
       monetag_postback_secret?: string;
       generate_random?: boolean;
@@ -1619,6 +1837,26 @@ export function createApiRouter(): express.Router {
     try {
       if (payload.system_settings && typeof payload.system_settings === 'object') {
         const s = payload.system_settings as Record<string, unknown>;
+        const currentSettings = getSystemSettings();
+        const envOwner = (process.env.TELEGRAM_OWNER_ID || '').trim();
+        const envZone = (process.env.MONETAG_ZONE_ID || '').trim();
+        const envMiniApp = (process.env.MINIAPP_URL || '').trim();
+        const nextOwnerId = envOwner
+          ? String(currentSettings.telegram_owner_id || '')
+          : String(s.telegram_owner_id ?? '').trim() || String(currentSettings.telegram_owner_id || '');
+        const nextMiniAppUrl = envMiniApp
+          ? String(currentSettings.miniapp_url || '')
+          : String(s.miniapp_url ?? '').trim() || String(currentSettings.miniapp_url || '');
+        const nextZoneId = envZone
+          ? String(currentSettings.monetag_zone_id || '')
+          : String(s.monetag_zone_id ?? '').trim() || String(currentSettings.monetag_zone_id || '');
+        const restoredBanner = String(s.miniapp_banner_url ?? '').trim();
+        const nextBanner = restoredBanner
+          ? isValidBannerImageValue(restoredBanner)
+            ? restoredBanner
+            : String(currentSettings.miniapp_banner_url || '')
+          : String(currentSettings.miniapp_banner_url || '');
+
         db.prepare(`
           UPDATE system_settings
           SET global_posting_interval_minutes = ?,
@@ -1628,6 +1866,7 @@ export function createApiRouter(): express.Router {
               miniapp_url = ?,
               miniapp_title = ?,
               miniapp_subtitle = ?,
+              miniapp_banner_url = ?,
               monetag_zone_id = ?,
               monetag_sdk_url = ?,
               global_access_url = ?,
@@ -1639,13 +1878,14 @@ export function createApiRouter(): express.Router {
           Number(s.global_posting_interval_minutes || 60),
           Number(s.global_delete_after_minutes || 300),
           Number(s.scheduler_enabled ?? 1),
-          String(s.telegram_owner_id || ''),
-          String(s.miniapp_url || ''),
-          String(s.miniapp_title || ''),
-          String(s.miniapp_subtitle || ''),
-          String(s.monetag_zone_id || ''),
-          String(s.monetag_sdk_url || '//libtl.com/sdk.js'),
-          String(s.global_access_url || ''),
+          nextOwnerId,
+          nextMiniAppUrl,
+          String(s.miniapp_title ?? currentSettings.miniapp_title ?? ''),
+          String(s.miniapp_subtitle ?? currentSettings.miniapp_subtitle ?? ''),
+          nextBanner,
+          nextZoneId,
+          String(s.monetag_sdk_url || currentSettings.monetag_sdk_url || '//libtl.com/sdk.js'),
+          String(s.global_access_url ?? currentSettings.global_access_url ?? ''),
           Number(s.access_cooldown_minutes || 5),
           Number(s.referral_enabled ?? 1)
         );
@@ -1812,7 +2052,8 @@ export function createApiRouter(): express.Router {
       config: {
         miniapp_title: settings.miniapp_title,
         miniapp_subtitle: settings.miniapp_subtitle,
-        monetag_zone_id: settings.monetag_zone_id,
+        miniapp_banner_url: String(settings.miniapp_banner_url || ''),
+        monetag_zone_id: getEffectiveMonetagZoneId(settings),
         monetag_sdk_url: settings.monetag_sdk_url,
         referral_enabled: Number(settings.referral_enabled) === 1,
         bot_username: settings.bot_username,
@@ -1852,17 +2093,18 @@ export function createApiRouter(): express.Router {
 
     const nextStep = completed + 1;
     const settings = getSystemSettings();
+    const effectiveZoneId = getEffectiveMonetagZoneId(settings);
     const ymid = crypto.randomUUID();
 
     db.prepare(`
       INSERT INTO ad_sessions (ymid, telegram_user_id, step_number, zone_id, status)
       VALUES (?, ?, ?, ?, 'created')
-    `).run(ymid, tgUser.id, nextStep, String(settings.monetag_zone_id || ''));
+    `).run(ymid, tgUser.id, nextStep, effectiveZoneId);
 
     res.status(201).json({
       ymid,
       step_number: nextStep,
-      zone_id: String(settings.monetag_zone_id || ''),
+      zone_id: effectiveZoneId,
     });
   });
 

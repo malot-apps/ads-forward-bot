@@ -106,3 +106,51 @@ npm run dev
 - **রিস্টার্ট রিকভারি:** সার্ভার রিস্টার্ট হলেও চলমান পোস্টিং কিউ (`auto_post`) এবং নির্ধারিত ডিলিট জব (`delete_post`) ডেটাবেস থেকে স্বয়ংক্রিয়ভাবে পুনরুদ্ধার হয়।
 - **ব্যাকআপ ও রিস্টোর:** ড্যাশবোর্ডের **Backup & Restore** থেকে JSON স্ন্যাপশট নেওয়া যায় (এতে কখনোই এনক্রিপ্টেড বট টোকেন বা সিক্রেট এক্সপোর্ট হয় না)। VPS-এ PostgreSQL ব্যাকআপের জন্য `vps-stack/scripts/backup.sh` ও `restore.sh` রয়েছে।
 - **SaaS রেডি আর্কিটেকচার:** প্রতিটি টেবিল ও কোয়েরি `tenants` টেবিল ও `tenant_id` আইসোলেশন কাঠামো অনুসরণ করে। বর্তমান **Free Edition**-এ কোনো পেমেন্ট গেটওয়ে বা পাবলিক সাইন-আপ নেই, তবে ভবিষ্যতে সহজেই মাল্টি-টেন্যান্ট সাবস্ক্রিপশন যোগ করা যাবে।
+
+---
+
+## ৭. Render প্রোডাকশন ডিপ্লয়মেন্ট ও কনফিগারেশন গাইড
+
+Render-এ প্রতিটি GitHub আপডেট বা রিডপ্লয়ের পর কন্টেইনারের লোকাল ফাইল মুছে যায়। তাই **Render Environment Variables** (সিক্রেট ও ডিপ্লয়মেন্ট সেটিংস) এবং **Render Persistent Disk** (ডাইনামিক অ্যাপ ডাটা ও SQLite) আলাদাভাবে সংরক্ষণ করা হয়েছে।
+
+### ধাপ ১: Render Persistent Disk যুক্ত করুন (`/var/data`)
+1. Render Dashboard → আপনার Web Service → **Disks** ট্যাবে যান।
+2. **Add Disk** ক্লিক করে নিচের সেটিংস দিন:
+   - **Name:** `telepulse-data`
+   - **Mount Path:** `/var/data`
+   - **Size:** `1 GB` (বা প্রয়োজন অনুযায়ী)
+
+**Persistent Disk-এ যা সংরক্ষিত থাকে (`/var/data/telepulse.db` ও `/var/data/uploads/`):**
+- ডাইনামিক অ্যাডমিন সেটিংস (পোস্টিং ইন্টারভাল, অটো-ডিলিট সময়, Mini App শিরোনাম/সাবটাইটেল, ব্যানার ইমেজ আপলোড)
+- টেলিগ্রাম Destinations (গ্রুপ/চ্যানেল), Templates, Main Posts ও Posting Queue/History
+- Visitors, Referrals, Ad Verification Sessions (`ymid`), Monetag Postback Events ও Audit Logs
+- (Env var সেট না থাকলে) উইজার্ডে দেওয়া এনক্রিপ্টেড ক্রেডেনশিয়াল
+
+### ধাপ ২: Render Environment Variables সেট করুন
+Render → **Environment** ট্যাবে নিচের এনভায়রনমেন্ট ভ্যারিয়েবলগুলো যোগ করুন:
+
+| Key | আবশ্যিক? | বিবরণ ও উদাহরণ |
+| :--- | :--- | :--- |
+| `NODE_ENV` | হ্যাঁ | `production` |
+| `DATA_DIR` | হ্যাঁ | `/var/data` (Render Persistent Disk মাউন্ট পাথ) |
+| `APP_URL` | হ্যাঁ | `https://your-service.onrender.com` (সার্ভিসের পাবলিক HTTPS URL) |
+| `ENCRYPTION_KEY` | হ্যাঁ | ৬৪ অক্ষরের হেক্স স্ট্রিং (`openssl rand -hex 32`) — AES-256-GCM এনক্রিপশনের জন্য |
+| `SESSION_SECRET` | হ্যাঁ | ৬৪ অক্ষরের হেক্স স্ট্রিং (`openssl rand -hex 32`) — রিডপ্লয়ের পরও অ্যাডমিন সেশন টোকেন ভ্যালিড রাখতে |
+| `ADMIN_USERNAME` | প্রোডাকশনে প্রস্তাবিত | অ্যাডমিন ড্যাশবোর্ডের মালিকের ইউজারনেম |
+| `ADMIN_PASSWORD` | প্রোডাকশনে প্রস্তাবিত | অ্যাডমিন ড্যাশবোর্ডের শক্তিশালী পাসওয়ার্ড (কমপক্ষে ৮ অক্ষর) |
+| `TELEGRAM_BOT_TOKEN` | প্রোডাকশনে প্রস্তাবিত | `@BotFather` থেকে পাওয়া বট টোকেন |
+| `TELEGRAM_OWNER_ID` | প্রোডাকশনে প্রস্তাবিত | আপনার সংখ্যাসূচক টেলিগ্রাম ইউজার আইডি |
+| `MONETAG_ZONE_ID` | প্রোডাকশনে প্রস্তাবিত | আপনার Monetag Telegram Mini App Zone ID |
+| `MONETAG_POSTBACK_SECRET` | প্রোডাকশনে প্রস্তাবিত | Monetag পোস্টব্যাক যাচাইয়ের গোপন সিক্রেট (কমপক্ষে ৮ অক্ষর) |
+| `MINIAPP_URL` | ঐচ্ছিক | নির্দিষ্ট Mini App URL লক করতে চাইলে (যেমন Vercel URL: `https://your-app.vercel.app/miniapp`); খালি রাখলে `APP_URL/miniapp` বা ড্যাশবোর্ডে সেট করা URL ব্যবহার হয় |
+| `CORS_ORIGINS` | ঐচ্ছিক | Vercel বা আলাদা ডোমেইন থেকে Mini App চালালে কমা-সেপারেটেড অরিজিন দিন (যেমন `https://your-app.vercel.app`) |
+
+### এনভায়রনমেন্ট ভ্যারিয়েবল অগ্রাধিকার (Precedence) ও সেফগার্ড নিয়ম
+1. **Env Var সবসময় অগ্রাধিকার পায়:** Render Environment Variables-এ যে মান সেট করা থাকবে, অ্যাপ সবসময় সেটিই ব্যবহার করবে (Bot, Monetag, Auth ও Mini App API জুড়ে)।
+2. **খালি ডেটাবেস ভ্যালু কখনো Env Secret ওভাররাইট করবে না:** ড্যাশবোর্ড সেটিংস সেভ, সেটআপ উইজার্ড বা ব্যাকআপ রিস্টোর করলেও Render Env-এ থাকা সিক্রেট কখনো মুছে বা পরিবর্তন হয়ে যাবে না; ড্যাশবোর্ডে সেগুলো `Managed via Render Env` হিসেবে লক অবস্থায় দেখাবে।
+3. **রিস্টার্ট ও GitHub আপডেট-নিরাপদ:** GitHub থেকে নতুন কোড ডিপ্লয় হলেও `/var/data/telepulse.db` এবং `/var/data/uploads/` অক্ষত থাকে এবং বিদ্যমান ডেটাবেস বা এনক্রিপ্টেড সিক্রেট কখনো রিসেট হয় না।
+
+### ধাপ ৩: Build ও Start Command
+- **Build Command:** `npm ci && npm run build`
+- **Start Command:** `npm start`
+- **Health Check Path:** `/api/health`

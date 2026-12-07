@@ -3,16 +3,121 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
-const DATA_DIR = path.resolve(process.cwd(), 'data');
-if (!fs.existsSync(DATA_DIR)) {
-  fs.mkdirSync(DATA_DIR, { recursive: true });
+function isWritableDir(dirPath: string): boolean {
+  try {
+    if (!fs.existsSync(dirPath)) return false;
+    fs.accessSync(dirPath, fs.constants.R_OK | fs.constants.W_OK);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
+export interface StorageLocationInfo {
+  data_dir: string;
+  uploads_dir: string;
+  db_path: string;
+  source: 'env' | 'render_disk' | 'local';
+  migrated_from_legacy: boolean;
+}
+
+function resolveDataDir(): { dir: string; source: 'env' | 'render_disk' | 'local' } {
+  const envDir = (process.env.DATA_DIR || '').trim();
+  if (envDir) {
+    return { dir: path.resolve(envDir), source: 'env' };
+  }
+
+  // Auto-detect Render Persistent Disk mounted at /var/data even if DATA_DIR env var was omitted
+  const renderDiskDir = '/var/data';
+  if (isWritableDir(renderDiskDir)) {
+    return { dir: renderDiskDir, source: 'render_disk' };
+  }
+
+  return { dir: path.resolve(process.cwd(), 'data'), source: 'local' };
+}
+
+function ensureDirectory(dirPath: string): void {
+  if (!fs.existsSync(dirPath)) {
+    fs.mkdirSync(dirPath, { recursive: true });
+  }
+}
+
+function copyFileAtomic(src: string, dest: string): void {
+  const tmpDest = `${dest}.migrating-${process.pid}`;
+  fs.copyFileSync(src, tmpDest);
+  fs.renameSync(tmpDest, dest);
+}
+
+function migrateLegacyDataIfNeeded(targetDataDir: string, targetDbPath: string, targetUploadsDir: string): boolean {
+  const legacyDir = path.resolve(process.cwd(), 'data');
+  if (path.resolve(targetDataDir) === legacyDir) {
+    return false;
+  }
+
+  let migrated = false;
+  const legacyDbPath = path.join(legacyDir, 'telepulse.db');
+
+  // Never overwrite an existing target database
+  if (!fs.existsSync(targetDbPath) && fs.existsSync(legacyDbPath)) {
+    try {
+      const stat = fs.statSync(legacyDbPath);
+      if (stat.size > 0) {
+        copyFileAtomic(legacyDbPath, targetDbPath);
+        for (const suffix of ['-wal', '-shm']) {
+          const legacySidecar = `${legacyDbPath}${suffix}`;
+          const targetSidecar = `${targetDbPath}${suffix}`;
+          if (fs.existsSync(legacySidecar) && !fs.existsSync(targetSidecar)) {
+            copyFileAtomic(legacySidecar, targetSidecar);
+          }
+        }
+        migrated = true;
+      }
+    } catch (err) {
+      console.error('Failed to migrate legacy database to persistent DATA_DIR:', err);
+    }
+  }
+
+  const legacyUploadsDir = path.join(legacyDir, 'uploads');
+  if (fs.existsSync(legacyUploadsDir)) {
+    try {
+      const entries = fs.readdirSync(legacyUploadsDir);
+      for (const entry of entries) {
+        const srcFile = path.join(legacyUploadsDir, entry);
+        const destFile = path.join(targetUploadsDir, entry);
+        if (fs.statSync(srcFile).isFile() && !fs.existsSync(destFile)) {
+          copyFileAtomic(srcFile, destFile);
+        }
+      }
+    } catch (err) {
+      console.error('Failed to migrate legacy uploaded assets:', err);
+    }
+  }
+
+  return migrated;
+}
+
+const resolvedStorage = resolveDataDir();
+export const DATA_DIR = resolvedStorage.dir;
+export const UPLOADS_DIR = path.join(DATA_DIR, 'uploads');
+ensureDirectory(DATA_DIR);
+ensureDirectory(UPLOADS_DIR);
+
 export const DB_PATH = path.join(DATA_DIR, 'telepulse.db');
+const MIGRATED_FROM_LEGACY = migrateLegacyDataIfNeeded(DATA_DIR, DB_PATH, UPLOADS_DIR);
+
+export function getStorageInfo(): StorageLocationInfo {
+  return {
+    data_dir: DATA_DIR,
+    uploads_dir: UPLOADS_DIR,
+    db_path: DB_PATH,
+    source: resolvedStorage.source,
+    migrated_from_legacy: MIGRATED_FROM_LEGACY,
+  };
+}
 
 export const db = new DatabaseSync(DB_PATH);
 
-// High-concurrency & low-memory SQLite pragmas (tuned for low-resource VPS)
+// High-concurrency & low-memory SQLite pragmas (tuned for low-resource VPS & Render Persistent Disk)
 db.exec(`
   PRAGMA journal_mode = WAL;
   PRAGMA synchronous = NORMAL;
@@ -21,6 +126,14 @@ db.exec(`
   PRAGMA temp_store = MEMORY;
   PRAGMA cache_size = -8000;
 `);
+
+export function checkpointDatabase(): void {
+  try {
+    db.exec('PRAGMA wal_checkpoint(TRUNCATE);');
+  } catch {
+    // Ignore checkpoint errors during shutdown
+  }
+}
 
 function ensureColumn(tableName: string, columnName: string, columnDef: string): void {
   const cols = db.prepare(`PRAGMA table_info(${tableName})`).all() as Array<{ name: string }>;
@@ -78,6 +191,7 @@ export function initDatabase(): void {
       miniapp_url TEXT NOT NULL DEFAULT '',
       miniapp_title TEXT NOT NULL DEFAULT 'প্রিমিয়াম অ্যাক্সেস পোর্টাল',
       miniapp_subtitle TEXT NOT NULL DEFAULT '৩টি ভেরিফিকেশন ধাপ সম্পন্ন করে প্রাইভেট গ্রুপ অ্যাক্সেস আনলক করুন',
+      miniapp_banner_url TEXT NOT NULL DEFAULT '',
       monetag_zone_id TEXT NOT NULL DEFAULT '',
       monetag_sdk_url TEXT NOT NULL DEFAULT '//libtl.com/sdk.js',
       monetag_postback_secret TEXT NOT NULL DEFAULT '',
@@ -285,6 +399,7 @@ export function initDatabase(): void {
   ensureColumn('system_settings', 'setup_completed', 'INTEGER NOT NULL DEFAULT 0');
   ensureColumn('system_settings', 'setup_step', 'INTEGER NOT NULL DEFAULT 1');
   ensureColumn('system_settings', 'instance_key_salt', "TEXT NOT NULL DEFAULT ''");
+  ensureColumn('system_settings', 'miniapp_banner_url', "TEXT NOT NULL DEFAULT ''");
 
   // Ensure default singleton system_settings row exists
   const initialSalt = crypto.randomBytes(16).toString('hex');
@@ -308,10 +423,16 @@ export function initDatabase(): void {
     db.prepare('UPDATE system_settings SET instance_key_salt = ? WHERE id = 1').run(initialSalt);
   }
 
-  // If pre-existing DB already has an admin claimed AND bot/monetag configured via env, preserve setup_completed
+  // Auto-mark setup_completed if full production configuration is provided via environment variables
+  // OR if a pre-existing DB already claimed admin and has TELEGRAM_BOT_TOKEN configured
   const existingAdmin = db.prepare('SELECT id FROM admin_credentials WHERE id = 1').get();
-  if (existingAdmin && process.env.TELEGRAM_BOT_TOKEN) {
-    db.prepare('UPDATE system_settings SET setup_completed = 1 WHERE id = 1 AND setup_completed = 0').run();
+  const hasEnvAdmin = Boolean((process.env.ADMIN_USERNAME || '').trim() && (process.env.ADMIN_PASSWORD || '').trim());
+  const hasEnvBot = Boolean((process.env.TELEGRAM_BOT_TOKEN || '').trim());
+  const hasEnvOwner = /^\d{5,20}$/.test((process.env.TELEGRAM_OWNER_ID || '').trim());
+  const hasEnvZone = /^\d{4,15}$/.test((process.env.MONETAG_ZONE_ID || '').trim());
+
+  if ((existingAdmin && hasEnvBot) || (hasEnvAdmin && hasEnvBot && hasEnvOwner && hasEnvZone)) {
+    db.prepare('UPDATE system_settings SET setup_completed = 1, setup_step = 6 WHERE id = 1 AND setup_completed = 0').run();
   }
 
   // Recover any stale locks after process/VPS restart

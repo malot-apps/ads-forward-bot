@@ -1,150 +1,148 @@
-import React, { useEffect, useRef, useState } from 'react';
-import { motion } from 'motion/react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { MotionConfig } from 'motion/react';
+import { apiFetch, getInMemorySession, resolveApiUrl } from '../api';
+import { AccessUnlockCard } from './miniapp/AccessUnlockCard';
+import { AdvertisementCard } from './miniapp/AdvertisementCard';
+import { ErrorScreen } from './miniapp/ErrorScreen';
+import { HeroCard } from './miniapp/HeroCard';
+import { LoadingScreen } from './miniapp/LoadingScreen';
+import { MiniAppHeader } from './miniapp/MiniAppHeader';
+import { ReferralCard } from './miniapp/ReferralCard';
+import { StatusToast } from './miniapp/StatusToast';
+import type {
+  AdVerificationPhase,
+  MiniAppSessionResponse,
+  MiniAppStatusResponse,
+  ToastMessage,
+} from './miniapp/types';
+import { UserProfileCard } from './miniapp/UserProfileCard';
+import { VerificationProgress } from './miniapp/VerificationProgress';
 import {
-  ArrowLeft,
-  Check,
-  CheckCircle2,
-  Clock,
-  Copy,
-  ExternalLink,
-  Gift,
-  Lock,
-  Play,
-  RefreshCw,
-  ShieldAlert,
-  ShieldCheck,
-} from 'lucide-react';
-import { apiFetch, getInMemorySession } from '../api';
-
-const BANNER_IMAGE = '/src/assets/images/miniapp_neon_banner_1796661599623.jpg';
-
-interface MiniAppSessionResponse {
-  visitor: {
-    telegram_user_id: string;
-    first_name: string;
-    username: string;
-    steps_completed: number;
-    entitlement_granted: boolean;
-    entitlement_revoked: boolean;
-    revoked_reason: string;
-    referral_code: string;
-    is_preview_sandbox: boolean;
-  };
-  config: {
-    miniapp_title: string;
-    miniapp_subtitle: string;
-    monetag_zone_id: string;
-    monetag_sdk_url: string;
-    referral_enabled: boolean;
-    bot_username: string;
-    access_cooldown_minutes: number;
-  };
-  referrals: {
-    total: number;
-    qualified: number;
-  };
-  access: {
-    unlocked: boolean;
-    available: boolean;
-    access_url: string;
-    destination_title: string;
-    cooldown_remaining_seconds: number;
-  };
-}
+  getMiniAppHeaders,
+  getTelegramWebApp,
+  toBengaliDigits,
+  triggerHaptic,
+} from './miniapp/utils';
 
 interface MiniAppViewProps {
   previewToken?: string;
   onBackToAdmin?: () => void;
 }
 
-declare global {
-  interface Window {
-    Telegram?: {
-      WebApp?: {
-        initData?: string;
-        initDataUnsafe?: { start_param?: string };
-        ready?: () => void;
-        expand?: () => void;
-      };
-    };
-    [key: string]: unknown;
-  }
-}
-
-function toBengaliDigits(val: number | string): string {
-  const map = ['০', '১', '২', '৩', '৪', '৫', '৬', '৭', '৮', '৯'];
-  return String(val).replace(/\d/g, (d) => map[Number(d)] ?? d);
-}
-
-function formatCountdown(seconds: number): string {
-  const m = Math.floor(seconds / 60);
-  const s = seconds % 60;
-  return `${toBengaliDigits(String(m).padStart(2, '0'))}:${toBengaliDigits(String(s).padStart(2, '0'))}`;
-}
-
-export const MiniAppView: React.FC<MiniAppViewProps> = ({ previewToken, onBackToAdmin }) => {
+export const MiniAppView: React.FC<MiniAppViewProps> = ({
+  previewToken,
+  onBackToAdmin,
+}) => {
   const [data, setData] = useState<MiniAppSessionResponse | null>(null);
   const [loading, setLoading] = useState(true);
+  const [refreshing, setRefreshing] = useState(false);
   const [authError, setAuthError] = useState('');
+
   const [activeYmid, setActiveYmid] = useState<string | null>(null);
-  const [adPhase, setAdPhase] = useState<'idle' | 'showing' | 'verifying_postback' | 'failed' | 'unavailable'>('idle');
+  const [adPhase, setAdPhase] = useState<AdVerificationPhase>('idle');
   const [statusMessage, setStatusMessage] = useState('');
   const [cooldownSec, setCooldownSec] = useState(0);
-  const [copiedRef, setCopiedRef] = useState(false);
+  const [retryingAccess, setRetryingAccess] = useState(false);
+  const [toast, setToast] = useState<ToastMessage | null>(null);
 
   const pollTimerRef = useRef<number | null>(null);
+  const toastTimerRef = useRef<number | null>(null);
+  const stepRequestLockRef = useRef(false);
 
-  const getMiniAppHeaders = (): Record<string, string> => {
-    const tgInit = window.Telegram?.WebApp?.initData || '';
-    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-    if (tgInit) {
-      headers['X-Telegram-Init-Data'] = tgInit;
-    } else if (previewToken) {
-      headers['X-Miniapp-Preview-Token'] = previewToken;
-    }
-    const qs = new URLSearchParams(window.location.search);
-    const startParam = window.Telegram?.WebApp?.initDataUnsafe?.start_param || qs.get('startapp') || '';
-    if (startParam) headers['X-Miniapp-Start-Param'] = startParam;
-    return headers;
-  };
+  const showToast = useCallback(
+    (type: ToastMessage['type'], text: string) => {
+      if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
+      setToast({ id: Date.now(), type, text });
+      toastTimerRef.current = window.setTimeout(() => {
+        setToast(null);
+      }, 4200);
+    },
+    []
+  );
 
-  const loadSession = async () => {
-    setLoading(true);
-    setAuthError('');
+  // Initialize official Telegram WebApp SDK cleanly
+  useEffect(() => {
+    const tg = getTelegramWebApp();
+    if (!tg) return;
     try {
-      window.Telegram?.WebApp?.ready?.();
-      window.Telegram?.WebApp?.expand?.();
-
-      const qs = new URLSearchParams(window.location.search);
-      const destId = qs.get('dest') ? Number(qs.get('dest')) : undefined;
-      const startParam = window.Telegram?.WebApp?.initDataUnsafe?.start_param || qs.get('startapp') || undefined;
-
-      const res = await fetch('/api/miniapp/session', {
-        method: 'POST',
-        headers: getMiniAppHeaders(),
-        body: JSON.stringify({ dest_id: destId, start_param: startParam }),
-      });
-
-      const json = (await res.json()) as MiniAppSessionResponse & { error?: string };
-      if (!res.ok) {
-        setAuthError(json.error || 'সেশন যাচাই করা যায়নি।');
-        return;
-      }
-      setData(json);
-      setCooldownSec(json.access.cooldown_remaining_seconds || 0);
+      tg.ready?.();
+      tg.expand?.();
+      tg.setHeaderColor?.('#050811');
+      tg.setBackgroundColor?.('#050811');
     } catch {
-      setAuthError('নেটওয়ার্ক সংযোগে সমস্যা হয়েছে। অনুগ্রহ করে আবার চেষ্টা করুন।');
-    } finally {
-      setLoading(false);
+      // Ignore unsupported Telegram WebApp API methods
     }
-  };
+  }, []);
+
+  // Wire Telegram BackButton when previewing from Admin inside Telegram WebView
+  useEffect(() => {
+    const tg = getTelegramWebApp();
+    if (!tg?.BackButton || !onBackToAdmin) return;
+    try {
+      tg.BackButton.show();
+      tg.BackButton.onClick(onBackToAdmin);
+    } catch {
+      // Ignore
+    }
+    return () => {
+      try {
+        tg.BackButton?.offClick(onBackToAdmin);
+        tg.BackButton?.hide();
+      } catch {
+        // Ignore
+      }
+    };
+  }, [onBackToAdmin]);
+
+  const loadSession = useCallback(
+    async (background = false) => {
+      if (background) {
+        setRefreshing(true);
+      } else {
+        setLoading(true);
+      }
+      setAuthError('');
+
+      try {
+        const tg = getTelegramWebApp();
+        const qs = new URLSearchParams(window.location.search);
+        const destRaw = qs.get('dest');
+        const destId = destRaw && /^\d+$/.test(destRaw) ? Number(destRaw) : undefined;
+        const startParam =
+          tg?.initDataUnsafe?.start_param || qs.get('startapp') || undefined;
+
+        const res = await fetch(resolveApiUrl('/api/miniapp/session'), {
+          method: 'POST',
+          headers: getMiniAppHeaders(previewToken),
+          body: JSON.stringify({ dest_id: destId, start_param: startParam }),
+        });
+
+        const json = (await res.json()) as MiniAppSessionResponse & { error?: string };
+        if (!res.ok) {
+          setAuthError(json.error || 'টেলিগ্রাম সেশন যাচাই করা যায়নি।');
+          return;
+        }
+        setData(json);
+        setCooldownSec(json.access.cooldown_remaining_seconds || 0);
+      } catch {
+        setAuthError(
+          'নেটওয়ার্ক সংযোগে সমস্যা হয়েছে। অনুগ্রহ করে ইন্টারনেট সংযোগ পরীক্ষা করে আবার চেষ্টা করুন।'
+        );
+      } finally {
+        setLoading(false);
+        setRefreshing(false);
+      }
+    },
+    [previewToken]
+  );
 
   useEffect(() => {
-    void loadSession();
+    void loadSession(false);
     return () => {
       if (pollTimerRef.current) window.clearInterval(pollTimerRef.current);
+      if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
     };
-  }, [previewToken]);
+  }, [loadSession]);
 
   // Dynamically load official Monetag TMA SDK script when zone_id is configured
   useEffect(() => {
@@ -172,61 +170,95 @@ export const MiniAppView: React.FC<MiniAppViewProps> = ({ previewToken, onBackTo
     return () => window.clearInterval(id);
   }, [cooldownSec > 0]);
 
-  const pollStatus = async (ymid: string) => {
-    try {
-      const res = await fetch(`/api/miniapp/status?ymid=${encodeURIComponent(ymid)}`, {
-        headers: getMiniAppHeaders(),
-      });
-      if (!res.ok) return;
-      const status = (await res.json()) as {
-        steps_completed: number;
-        entitlement_granted: boolean;
-        entitlement_revoked: boolean;
-        ad_session_status: string | null;
-        access: MiniAppSessionResponse['access'];
-      };
-
-      if (status.ad_session_status === 'postback_verified') {
-        if (pollTimerRef.current) {
-          window.clearInterval(pollTimerRef.current);
-          pollTimerRef.current = null;
-        }
-        setAdPhase('idle');
-        setActiveYmid(null);
-        setStatusMessage(
-          status.steps_completed >= 3
-            ? 'অভিনন্দন! আপনার ৩টি ধাপ সফলভাবে যাচাই হয়েছে।'
-            : `ধাপ ${toBengaliDigits(status.steps_completed)}/৩ সফলভাবে যাচাই হয়েছে!`
-        );
-        await loadSession();
-      } else if (status.ad_session_status === 'failed') {
-        if (pollTimerRef.current) {
-          window.clearInterval(pollTimerRef.current);
-          pollTimerRef.current = null;
-        }
-        setAdPhase('failed');
-        setStatusMessage('বিজ্ঞাপনটি ভ্যালিড হিসেবে যাচাই হয়নি। আপনার পূর্ববর্তী ধাপ সংরক্ষিত আছে, অনুগ্রহ করে পুনরায় চেষ্টা করুন।');
-      }
-    } catch {
-      // Keep polling silently on transient network glitches
+  const stopPolling = () => {
+    if (pollTimerRef.current) {
+      window.clearInterval(pollTimerRef.current);
+      pollTimerRef.current = null;
     }
   };
 
-  const handleStartStep = async () => {
-    if (!data || adPhase === 'showing' || adPhase === 'verifying_postback') return;
+  const pollStatus = useCallback(
+    async (ymid: string) => {
+      try {
+        const res = await fetch(
+          resolveApiUrl(`/api/miniapp/status?ymid=${encodeURIComponent(ymid)}`),
+          { headers: getMiniAppHeaders(previewToken) }
+        );
+        if (!res.ok) return;
+        const status = (await res.json()) as MiniAppStatusResponse;
+
+        if (status.ad_session_status === 'postback_verified') {
+          stopPolling();
+          setAdPhase('step_verified');
+          setActiveYmid(null);
+          triggerHaptic('success');
+
+          const msg =
+            status.steps_completed >= 3
+              ? 'অভিনন্দন! আপনার ৩টি ধাপই সফলভাবে যাচাই হয়েছে।'
+              : `ধাপ ${toBengaliDigits(status.steps_completed)}/৩ সফলভাবে যাচাই হয়েছে!`;
+          setStatusMessage(msg);
+          showToast('success', msg);
+
+          await loadSession(true);
+          window.setTimeout(() => {
+            setAdPhase((prev) => (prev === 'step_verified' ? 'idle' : prev));
+          }, 900);
+        } else if (status.ad_session_status === 'failed') {
+          stopPolling();
+          setAdPhase('failed');
+          triggerHaptic('error');
+          const failMsg =
+            'বিজ্ঞাপনটি ভ্যালিড হিসেবে যাচাই হয়নি। আপনার পূর্ববর্তী ধাপ সংরক্ষিত আছে — অনুগ্রহ করে পুনরায় চেষ্টা করুন।';
+          setStatusMessage(failMsg);
+          showToast('warning', failMsg);
+        } else if (status.ad_session_status === 'unavailable') {
+          stopPolling();
+          setAdPhase('unavailable');
+          triggerHaptic('warning');
+        }
+      } catch {
+        // Keep polling silently on transient network glitches
+      }
+    },
+    [loadSession, previewToken, showToast]
+  );
+
+  const handleStartStep = useCallback(async () => {
+    if (
+      !data ||
+      stepRequestLockRef.current ||
+      adPhase === 'loading_session' ||
+      adPhase === 'showing' ||
+      adPhase === 'verifying_postback'
+    ) {
+      return;
+    }
+
+    stepRequestLockRef.current = true;
+    triggerHaptic('light');
     setStatusMessage('');
-    setAdPhase('showing');
+    setAdPhase('loading_session');
 
     try {
-      const res = await fetch('/api/miniapp/ad-session', {
+      const res = await fetch(resolveApiUrl('/api/miniapp/ad-session'), {
         method: 'POST',
-        headers: getMiniAppHeaders(),
+        headers: getMiniAppHeaders(previewToken),
         body: '{}',
       });
-      const sessionData = (await res.json()) as { ymid?: string; step_number?: number; zone_id?: string; error?: string };
+      const sessionData = (await res.json()) as {
+        ymid?: string;
+        step_number?: number;
+        zone_id?: string;
+        error?: string;
+      };
+
       if (!res.ok || !sessionData.ymid) {
         setAdPhase('failed');
-        setStatusMessage(sessionData.error || 'নতুন ভেরিফিকেশন সেশন তৈরি করা যায়নি।');
+        const errMsg = sessionData.error || 'নতুন ভেরিফিকেশন সেশন তৈরি করা যায়নি।';
+        setStatusMessage(errMsg);
+        showToast('error', errMsg);
+        triggerHaptic('error');
         return;
       }
 
@@ -235,49 +267,64 @@ export const MiniAppView: React.FC<MiniAppViewProps> = ({ previewToken, onBackTo
 
       const zoneId = sessionData.zone_id || data.config.monetag_zone_id;
       const sdkFnName = `show_${zoneId}`;
-      const sdkFn = zoneId && typeof window[sdkFnName] === 'function'
-        ? (window[sdkFnName] as (opts?: Record<string, unknown>) => Promise<unknown>)
-        : null;
+      const win = window as unknown as Record<string, unknown>;
+      const sdkFn =
+        zoneId && typeof win[sdkFnName] === 'function'
+          ? (win[sdkFnName] as (opts?: Record<string, unknown>) => Promise<unknown>)
+          : null;
 
       if (sdkFn) {
+        setAdPhase('showing');
         try {
           await sdkFn({ ymid, requestVar: `step_${sessionData.step_number}` });
-          await fetch('/api/miniapp/ad-status', {
+          await fetch(resolveApiUrl('/api/miniapp/ad-status'), {
             method: 'POST',
-            headers: getMiniAppHeaders(),
+            headers: getMiniAppHeaders(previewToken),
             body: JSON.stringify({ ymid, status: 'sdk_completed' }),
           });
           setAdPhase('verifying_postback');
-          setStatusMessage('বিজ্ঞাপন দেখা সম্পন্ন হয়েছে। সার্ভার থেকে পোস্টব্যাক ভেরিফিকেশনের জন্য অপেক্ষা করা হচ্ছে...');
+          const waitMsg =
+            'বিজ্ঞাপন দেখা সম্পন্ন হয়েছে। সার্ভার থেকে পোস্টব্যাক যাচাইয়ের জন্য অপেক্ষা করা হচ্ছে...';
+          setStatusMessage(waitMsg);
+          showToast('info', waitMsg);
         } catch {
-          await fetch('/api/miniapp/ad-status', {
+          await fetch(resolveApiUrl('/api/miniapp/ad-status'), {
             method: 'POST',
-            headers: getMiniAppHeaders(),
+            headers: getMiniAppHeaders(previewToken),
             body: JSON.stringify({ ymid, status: 'unavailable' }),
-          });
+          }).catch(() => undefined);
           setAdPhase('unavailable');
-          setStatusMessage('এই মুহূর্তে বিজ্ঞাপনটি লোড করা যায়নি। আপনার পূর্ববর্তী ধাপ সংরক্ষিত আছে — অনুগ্রহ করে পুনরায় চেষ্টা করুন।');
+          const unavailMsg =
+            'এই মুহূর্তে বিজ্ঞাপনটি লোড করা যায়নি। আপনার পূর্ববর্তী ধাপ সংরক্ষিত আছে — অনুগ্রহ করে পুনরায় চেষ্টা করুন।';
+          setStatusMessage(unavailMsg);
+          showToast('warning', unavailMsg);
+          triggerHaptic('warning');
           return;
         }
       } else {
-        // Monetag SDK not active in preview or ad blocker active -> wait strictly for server postback
+        // Monetag SDK inactive in preview or ad-blocker present -> wait strictly for server postback
         setAdPhase('verifying_postback');
-        setStatusMessage(
-          zoneId
-            ? 'বিজ্ঞাপন সেশন তৈরি হয়েছে। সার্ভার-সাইড পোস্টব্যাক ভেরিফিকেশন অপেক্ষমাণ...'
-            : 'অ্যাড সেশন তৈরি হয়েছে (ymid জেনারেটেড)। সার্ভার পোস্টব্যাক ভেরিফিকেশনের জন্য অপেক্ষা করা হচ্ছে...'
-        );
+        const waitMsg = zoneId
+          ? 'বিজ্ঞাপন সেশন তৈরি হয়েছে। সার্ভার-সাইড পোস্টব্যাক ভেরিফিকেশন অপেক্ষমাণ...'
+          : 'সেশন তৈরি হয়েছে (ymid প্রস্তুত)। সার্ভার পোস্টব্যাক যাচাইয়ের জন্য অপেক্ষা করা হচ্ছে...';
+        setStatusMessage(waitMsg);
+        showToast('info', waitMsg);
       }
 
-      if (pollTimerRef.current) window.clearInterval(pollTimerRef.current);
+      stopPolling();
       pollTimerRef.current = window.setInterval(() => {
         void pollStatus(ymid);
       }, 2000);
     } catch {
       setAdPhase('failed');
-      setStatusMessage('সংযোগ বিচ্ছিন্ন হয়েছে। অনুগ্রহ করে পুনরায় চেষ্টা করুন।');
+      const netMsg = 'নেটওয়ার্ক সংযোগ বিচ্ছিন্ন হয়েছে। অনুগ্রহ করে পুনরায় চেষ্টা করুন।';
+      setStatusMessage(netMsg);
+      showToast('error', netMsg);
+      triggerHaptic('error');
+    } finally {
+      stepRequestLockRef.current = false;
     }
-  };
+  }, [adPhase, data, pollStatus, previewToken, showToast]);
 
   const handleAdminSimulateStepPostback = async (rewardType: 'valued' | 'not_valued') => {
     if (!activeYmid) return;
@@ -288,17 +335,37 @@ export const MiniAppView: React.FC<MiniAppViewProps> = ({ previewToken, onBackTo
       });
       await pollStatus(activeYmid);
     } catch {
-      // Ignore if not logged in as admin
+      showToast('error', 'স্যান্ডবক্স পোস্টব্যাক সিমুলেশন ব্যর্থ হয়েছে।');
     }
   };
 
+  const handleOpenAccessUrl = useCallback((url: string) => {
+    if (!url) return;
+    triggerHaptic('medium');
+    const tg = getTelegramWebApp();
+    if (tg && url.startsWith('https://t.me/') && tg.openTelegramLink) {
+      tg.openTelegramLink(url);
+      return;
+    }
+    if (tg?.openLink) {
+      tg.openLink(url);
+      return;
+    }
+    const anchor = document.createElement('a');
+    anchor.href = url;
+    anchor.target = '_blank';
+    anchor.rel = 'noopener noreferrer';
+    anchor.click();
+  }, []);
+
   const handleRetryAccessLink = async () => {
-    if (cooldownSec > 0) return;
+    if (cooldownSec > 0 || retryingAccess) return;
+    setRetryingAccess(true);
     setStatusMessage('');
     try {
-      const res = await fetch('/api/miniapp/retry-access', {
+      const res = await fetch(resolveApiUrl('/api/miniapp/retry-access'), {
         method: 'POST',
-        headers: getMiniAppHeaders(),
+        headers: getMiniAppHeaders(previewToken),
         body: '{}',
       });
       const json = (await res.json()) as {
@@ -308,339 +375,242 @@ export const MiniAppView: React.FC<MiniAppViewProps> = ({ previewToken, onBackTo
         message?: string;
       };
       if (json.available && json.access_url) {
-        await loadSession();
+        triggerHaptic('success');
+        showToast('success', 'অ্যাক্সেস লিংক এখন প্রস্তুত হয়েছে!');
+        await loadSession(true);
       } else {
         setCooldownSec(json.cooldown_remaining_seconds || 300);
-        setStatusMessage('লিংকটি এখনও প্রস্তুত নয়। অনুগ্রহ করে ৫ মিনিট পর পুনরায় চেষ্টা করুন।');
+        const msg =
+          json.message ||
+          'লিংকটি এখনও প্রস্তুত নয়। অনুগ্রহ করে কুলডাউন সময় শেষ হলে পুনরায় চেষ্টা করুন।';
+        setStatusMessage(msg);
+        showToast('warning', msg);
       }
     } catch {
-      setStatusMessage('পুনরায় চেষ্টা করতে ব্যর্থ হয়েছে।');
+      showToast('error', 'পুনরায় চেষ্টা করতে ব্যর্থ হয়েছে।');
+    } finally {
+      setRetryingAccess(false);
     }
   };
 
-  const handleCopyReferral = async () => {
-    if (!data) return;
-    const bot = data.config.bot_username || 'YourBot';
-    const refUrl = `https://t.me/${bot}?startapp=ref_${data.visitor.referral_code}`;
-    await navigator.clipboard.writeText(refUrl);
-    setCopiedRef(true);
-    setTimeout(() => setCopiedRef(false), 2000);
+  const handleCopyReferral = async (url: string) => {
+    try {
+      await navigator.clipboard.writeText(url);
+      triggerHaptic('success');
+      showToast('success', 'রেফারেল লিংক ক্লিপবোর্ডে কপি হয়েছে।');
+    } catch {
+      showToast('error', 'লিংক কপি করা যায়নি।');
+    }
   };
+
+  const handleShareReferral = async (url: string) => {
+    const tg = getTelegramWebApp();
+    const shareText = encodeURIComponent(
+      data?.config.miniapp_title || 'প্রিমিয়াম অ্যাক্সেস পোর্টালে যোগ দিন'
+    );
+    const tgShareUrl = `https://t.me/share/url?url=${encodeURIComponent(url)}&text=${shareText}`;
+
+    if (tg?.openTelegramLink) {
+      triggerHaptic('light');
+      tg.openTelegramLink(tgShareUrl);
+      return;
+    }
+
+    if (navigator.share) {
+      try {
+        await navigator.share({
+          title: data?.config.miniapp_title || 'TelePulse',
+          url,
+        });
+        return;
+      } catch {
+        // User cancelled or unsupported -> fallback to copy
+      }
+    }
+    await handleCopyReferral(url);
+  };
+
+  // Sync Telegram MainButton cleanly when running inside real Telegram WebApp
+  useEffect(() => {
+    const tg = getTelegramWebApp();
+    const mainBtn = tg?.MainButton;
+    if (!tg?.initData || !mainBtn || !data) return;
+
+    const unlocked = data.access.unlocked && !data.visitor.entitlement_revoked;
+    const isBusy =
+      adPhase === 'loading_session' ||
+      adPhase === 'showing' ||
+      adPhase === 'verifying_postback';
+
+    let handler: (() => void) | null = null;
+
+    if (data.visitor.entitlement_revoked) {
+      mainBtn.hide();
+    } else if (unlocked && data.access.available && data.access.access_url) {
+      mainBtn.setText('প্রবেশ করুন');
+      mainBtn.enable();
+      mainBtn.hideProgress();
+      mainBtn.show();
+      handler = () => handleOpenAccessUrl(data.access.access_url);
+      mainBtn.onClick(handler);
+    } else if (!unlocked) {
+      mainBtn.setText(
+        isBusy ? 'যাচাই চলছে...' : 'বিজ্ঞাপন দেখুন ও ধাপ সম্পন্ন করুন'
+      );
+      if (isBusy) {
+        mainBtn.disable();
+        mainBtn.showProgress(true);
+      } else {
+        mainBtn.enable();
+        mainBtn.hideProgress();
+      }
+      mainBtn.show();
+      handler = () => {
+        void handleStartStep();
+      };
+      mainBtn.onClick(handler);
+    } else {
+      mainBtn.hide();
+    }
+
+    return () => {
+      if (handler) mainBtn.offClick(handler);
+      mainBtn.hideProgress();
+      mainBtn.hide();
+    };
+  }, [adPhase, data, handleOpenAccessUrl, handleStartStep]);
 
   const adminLoggedIn = Boolean(getInMemorySession()?.token);
 
   if (loading) {
-    return (
-      <div className="min-h-screen bg-[#050811] text-slate-100 flex items-center justify-center p-6 font-bengali">
-        <div className="text-center space-y-3">
-          <div className="w-10 h-10 rounded-full border-2 border-sky-400 border-t-transparent animate-spin mx-auto" />
-          <p className="text-sm text-slate-300">পোর্টাল লোড হচ্ছে...</p>
-        </div>
-      </div>
-    );
+    return <LoadingScreen />;
   }
 
   if (authError || !data) {
     return (
-      <div className="min-h-screen bg-[#050811] text-slate-100 flex items-center justify-center p-6 font-bengali">
-        <div className="max-w-md w-full neon-glass rounded-3xl p-6 text-center space-y-4">
-          <ShieldAlert className="w-10 h-10 text-sky-400 mx-auto" />
-          <h1 className="text-lg font-semibold text-white">টেলিগ্রাম ভেরিফিকেশন প্রয়োজন</h1>
-          <p className="text-sm text-slate-300 leading-relaxed">
-            {authError || 'এই মিনি অ্যাপটি শুধুমাত্র অফিশিয়াল টেলিগ্রাম বটের মাধ্যমে ব্যবহারযোগ্য।'}
-          </p>
-          {onBackToAdmin && (
-            <button
-              onClick={onBackToAdmin}
-              className="w-full py-3 px-4 rounded-xl bg-sky-500/15 border border-sky-400/30 text-sky-300 text-sm font-medium cursor-pointer"
-            >
-              অ্যাডমিন ড্যাশবোর্ডে ফিরে যান
-            </button>
-          )}
-        </div>
-      </div>
+      <ErrorScreen
+        message={authError}
+        onRetry={() => void loadSession(false)}
+        onBackToAdmin={onBackToAdmin}
+      />
     );
   }
+
+  const tg = getTelegramWebApp();
+  const isTelegramConnected = Boolean(tg?.initData);
+  const avatarUrl = tg?.initDataUnsafe?.user?.photo_url;
 
   const stepsDone = data.visitor.steps_completed;
   const currentStep = Math.min(3, stepsDone + 1);
   const unlocked = data.access.unlocked && !data.visitor.entitlement_revoked;
-  const botName = data.config.bot_username || 'TelePulseBot';
-  const referralLink = `https://t.me/${botName}?startapp=ref_${data.visitor.referral_code}`;
 
   return (
-    <div className="min-h-screen bg-[#050811] text-slate-100 font-bengali relative overflow-x-hidden pb-10">
-      {/* Electric Blue Ambient Glow */}
-      <div
-        className="pointer-events-none fixed top-0 left-1/2 -translate-x-1/2 w-[540px] h-[340px] rounded-full opacity-25 blur-[110px]"
-        style={{ background: 'radial-gradient(circle, #00c2ff 0%, #2563eb 50%, transparent 80%)' }}
-      />
+    <MotionConfig reducedMotion="user">
+      <div className="min-h-screen bg-[#050811] text-slate-100 font-bengali relative overflow-x-hidden pb-safe">
+        {/* Ambient Electric Blue & Cyan Glow */}
+        <div
+          aria-hidden="true"
+          className="pointer-events-none fixed -top-24 left-1/2 -translate-x-1/2 w-[560px] h-[320px] rounded-full opacity-25 blur-[115px]"
+          style={{
+            background:
+              'radial-gradient(circle, #06b6d4 0%, #2563eb 52%, transparent 80%)',
+          }}
+        />
 
-      <div className="max-w-lg mx-auto px-4 pt-4 relative z-10 space-y-5">
-        {/* Top Bar for Preview Return if launched from Admin */}
-        {onBackToAdmin && (
-          <div className="flex items-center justify-between py-2">
-            <button
-              onClick={onBackToAdmin}
-              className="inline-flex items-center gap-1.5 text-xs text-sky-300 hover:text-sky-200 min-h-[40px] px-2 cursor-pointer"
-            >
-              <ArrowLeft className="w-4 h-4" />
-              <span>অ্যাডমিন প্যানেলে ফিরুন</span>
-            </button>
-            <span className="text-[11px] text-slate-400">প্রিভিউ স্যান্ডবক্স সক্রিয়</span>
-          </div>
-        )}
+        <StatusToast toast={toast} onDismiss={() => setToast(null)} />
 
-        {/* Hero Glass Card */}
-        <motion.div
-          initial={{ opacity: 0, y: 10 }}
-          animate={{ opacity: 1, y: 0 }}
-          transition={{ duration: 0.25 }}
-          className="rounded-3xl overflow-hidden neon-glass neon-border-glow"
-        >
-          <div className="relative h-36 bg-slate-900">
-            <img
-              src={BANNER_IMAGE}
-              alt="প্রিমিয়াম অ্যাক্সেস পোর্টাল ব্যানার"
-              referrerPolicy="no-referrer"
-              className="w-full h-full object-cover"
-            />
-            <div className="absolute inset-0 bg-gradient-to-t from-[#070B16] via-[#070B16]/55 to-transparent" />
-            <div className="absolute bottom-3.5 left-5 right-5">
-              <h1 className="text-lg font-bold text-white leading-snug">
-                {data.config.miniapp_title || 'প্রিমিয়াম অ্যাক্সেস পোর্টাল'}
-              </h1>
-            </div>
-          </div>
+        <MiniAppHeader
+          appTitle={data.config.miniapp_title || 'TelePulse'}
+          firstName={data.visitor.first_name}
+          avatarUrl={avatarUrl}
+          isPreviewSandbox={data.visitor.is_preview_sandbox}
+          isTelegramConnected={isTelegramConnected}
+          refreshing={refreshing}
+          onRefresh={() => void loadSession(true)}
+          onBackToAdmin={onBackToAdmin}
+        />
 
-          <div className="p-5 space-y-4">
-            <p className="text-xs sm:text-sm text-slate-300 leading-relaxed">
-              {data.config.miniapp_subtitle ||
-                '৩টি ভেরিফিকেশন ধাপ সম্পন্ন করে প্রাইভেট গ্রুপ অ্যাক্সেস আনলক করুন।'}
-            </p>
+        <main className="max-w-lg lg:max-w-5xl mx-auto px-4 pt-4 pb-6 relative z-10">
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
+            {/* Primary Verification & Unlock Column */}
+            <div className="lg:col-span-7 space-y-5">
+              <HeroCard
+                title={data.config.miniapp_title}
+                subtitle={data.config.miniapp_subtitle}
+                unlocked={unlocked}
+                stepsCompleted={stepsDone}
+                onStartAction={() => {
+                  const target = document.getElementById('ad-verification-card');
+                  target?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+                }}
+              />
 
-            {/* 3-Step Progress Header */}
-            <div className="flex items-center justify-between text-xs pt-1">
-              <span className="text-slate-300 font-medium">ভেরিফিকেশন অগ্রগতি</span>
-              <span className="text-sky-300 font-semibold">
-                ধাপ {toBengaliDigits(stepsDone)}/৩ সম্পন্ন
-              </span>
-            </div>
+              <VerificationProgress
+                stepsCompleted={stepsDone}
+                unlocked={unlocked}
+                revoked={data.visitor.entitlement_revoked}
+                adPhase={adPhase}
+              />
 
-            {/* 3 Step Cards */}
-            <div className="grid grid-cols-3 gap-2.5">
-              {[1, 2, 3].map((step) => {
-                const isVerified = stepsDone >= step;
-                const isCurrent = !unlocked && !data.visitor.entitlement_revoked && currentStep === step;
-                return (
-                  <div
-                    key={step}
-                    className={`rounded-2xl p-3 border text-center transition-all ${
-                      isVerified
-                        ? 'bg-sky-500/15 border-sky-400/50 text-sky-200'
-                        : isCurrent
-                        ? 'bg-[#0D1528] border-sky-400/40 text-white'
-                        : 'bg-[#070B16]/80 border-slate-800/80 text-slate-500'
-                    }`}
-                  >
-                    <div className="flex justify-center mb-1.5">
-                      {isVerified ? (
-                        <CheckCircle2 className="w-5 h-5 text-sky-400" />
-                      ) : isCurrent ? (
-                        <Play className="w-5 h-5 text-sky-300" />
-                      ) : (
-                        <Lock className="w-4 h-4 text-slate-600" />
-                      )}
-                    </div>
-                    <div className="text-xs font-semibold">ধাপ {toBengaliDigits(step)}/৩</div>
-                    <div className="text-[11px] mt-0.5 opacity-80">
-                      {isVerified ? 'যাচাইকৃত' : isCurrent ? 'প্রস্তুত' : 'অপেক্ষমাণ'}
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
-          </div>
-        </motion.div>
-
-        {/* Status Feedback Banner */}
-        {statusMessage && (
-          <div
-            className={`rounded-2xl px-4 py-3.5 border text-xs sm:text-sm leading-relaxed ${
-              adPhase === 'failed' || adPhase === 'unavailable'
-                ? 'bg-amber-500/10 border-amber-400/30 text-amber-200'
-                : 'bg-sky-500/10 border-sky-400/30 text-sky-200'
-            }`}
-          >
-            {statusMessage}
-          </div>
-        )}
-
-        {/* Main Interactive Action Card */}
-        <div className="rounded-3xl neon-glass p-5 space-y-4">
-          {data.visitor.entitlement_revoked ? (
-            <div className="text-center space-y-2 py-2">
-              <ShieldAlert className="w-9 h-9 text-rose-400 mx-auto" />
-              <h2 className="text-base font-semibold text-white">অ্যাক্সেস বাতিল করা হয়েছে</h2>
-              <p className="text-xs text-slate-300 leading-relaxed">
-                অ্যাডমিন কর্তৃক আপনার অ্যাক্সেস অনুমোদন বাতিল করা হয়েছে। অনুগ্রহ করে সাপোর্টে যোগাযোগ করুন।
-              </p>
-            </div>
-          ) : unlocked ? (
-            data.access.available && data.access.access_url ? (
-              <div className="space-y-4 text-center">
-                <div className="w-12 h-12 rounded-2xl bg-emerald-500/15 border border-emerald-400/30 flex items-center justify-center mx-auto text-emerald-400">
-                  <ShieldCheck className="w-6 h-6" />
-                </div>
-                <div>
-                  <h2 className="text-base font-semibold text-white">অ্যাক্সেস সফলভাবে আনলক হয়েছে!</h2>
-                  <p className="text-xs text-slate-300 mt-1">
-                    {data.access.destination_title
-                      ? `${data.access.destination_title} — প্রবেশ করতে নিচের বাটনে ক্লিক করুন।`
-                      : 'প্রাইভেট গ্রুপ বা চ্যানেলে প্রবেশ করতে নিচের বাটনে ক্লিক করুন।'}
-                  </p>
-                </div>
-                <a
-                  href={data.access.access_url}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="w-full min-h-[48px] electric-cta rounded-2xl text-white text-sm font-semibold flex items-center justify-center gap-2 transition-transform active:scale-[0.98]"
-                >
-                  <span>এখনই প্রবেশ করুন</span>
-                  <ExternalLink className="w-4 h-4" />
-                </a>
-              </div>
-            ) : (
-              <div className="space-y-4 text-center">
-                <div className="w-12 h-12 rounded-2xl bg-amber-500/15 border border-amber-400/30 flex items-center justify-center mx-auto text-amber-300">
-                  <Clock className="w-6 h-6" />
-                </div>
-                <div>
-                  <h2 className="text-base font-semibold text-white">অ্যাক্সেস লিংকটি এখনও প্রস্তুত নয়</h2>
-                  <p className="text-xs text-slate-300 mt-1.5 leading-relaxed">
-                    আপনার ৩টি ভেরিফিকেশন ধাপ সফলভাবে সম্পন্ন হয়েছে, তবে এই মুহূর্তে অ্যাক্সেস লিংকটি উপলব্ধ নেই। অনুগ্রহ করে কিছুক্ষণ পর পুনরায় চেষ্টা করুন।
-                  </p>
-                </div>
-                <button
-                  onClick={() => void handleRetryAccessLink()}
-                  disabled={cooldownSec > 0}
-                  className="w-full min-h-[48px] rounded-2xl bg-sky-500/15 border border-sky-400/35 text-sky-200 text-sm font-semibold flex items-center justify-center gap-2 disabled:opacity-50 cursor-pointer"
-                >
-                  <RefreshCw className="w-4 h-4" />
-                  <span>
-                    {cooldownSec > 0
-                      ? `পুনরায় চেষ্টা করুন (${formatCountdown(cooldownSec)})`
-                      : 'পুনরায় চেষ্টা করুন'}
-                  </span>
-                </button>
-              </div>
-            )
-          ) : (
-            <div className="space-y-4">
-              <div className="flex items-center justify-between">
-                <div>
-                  <h2 className="text-base font-semibold text-white">
-                    ধাপ {toBengaliDigits(currentStep)}/৩ ভেরিফিকেশন
-                  </h2>
-                  <p className="text-xs text-slate-400 mt-0.5">
-                    সার্ভার-সাইড পোস্টব্যাক যাচাইয়ের মাধ্যমে পরবর্তী ধাপ আনলক হবে।
-                  </p>
-                </div>
-              </div>
-
-              <button
-                onClick={() => void handleStartStep()}
-                disabled={adPhase === 'showing' || adPhase === 'verifying_postback'}
-                className="w-full min-h-[50px] electric-cta rounded-2xl text-white text-sm font-semibold flex items-center justify-center gap-2 disabled:opacity-60 transition-transform active:scale-[0.98] cursor-pointer"
-              >
-                {adPhase === 'verifying_postback' ? (
-                  <>
-                    <RefreshCw className="w-4 h-4 animate-spin" />
-                    <span>পোস্টব্যাক যাচাই চলছে...</span>
-                  </>
-                ) : (
-                  <>
-                    <Play className="w-4 h-4" />
-                    <span>
-                      {adPhase === 'failed' || adPhase === 'unavailable'
-                        ? `ধাপ ${toBengaliDigits(currentStep)}/৩ পুনরায় চেষ্টা করুন`
-                        : `ধাপ ${toBengaliDigits(currentStep)}/৩ শুরু করুন`}
-                    </span>
-                  </>
-                )}
-              </button>
-
-              {activeYmid && adPhase === 'verifying_postback' && (
-                <div className="space-y-2.5 pt-2 border-t border-slate-800/80">
-                  <div className="flex items-center justify-between text-[11px] text-slate-400">
-                    <span>সেশন আইডি (ymid):</span>
-                    <button
-                      onClick={() => void pollStatus(activeYmid)}
-                      className="text-sky-300 hover:text-sky-200 font-medium cursor-pointer"
-                    >
-                      স্ট্যাটাস চেক করুন
-                    </button>
-                  </div>
-                  <div className="text-[11px] font-mono-tabular text-sky-300/90 bg-[#070B16] p-2.5 rounded-xl border border-slate-800 break-all select-all">
-                    {activeYmid}
-                  </div>
-
-                  {/* Admin-only staging verification trigger when previewing inside Dashboard */}
-                  {data.visitor.is_preview_sandbox && adminLoggedIn && (
-                    <div className="pt-2 flex flex-wrap gap-2">
-                      <button
-                        onClick={() => void handleAdminSimulateStepPostback('valued')}
-                        className="flex-1 py-2 px-3 rounded-xl bg-emerald-500/15 border border-emerald-400/30 text-emerald-200 text-xs font-medium cursor-pointer"
-                      >
-                        Admin Test: Valued Postback
-                      </button>
-                      <button
-                        onClick={() => void handleAdminSimulateStepPostback('not_valued')}
-                        className="flex-1 py-2 px-3 rounded-xl bg-rose-500/15 border border-rose-400/30 text-rose-200 text-xs font-medium cursor-pointer"
-                      >
-                        Admin Test: Not Valued
-                      </button>
-                    </div>
-                  )}
-                </div>
+              {data.visitor.entitlement_revoked || unlocked ? (
+                <AccessUnlockCard
+                  revoked={data.visitor.entitlement_revoked}
+                  revokedReason={data.visitor.revoked_reason}
+                  available={data.access.available}
+                  accessUrl={data.access.access_url}
+                  destinationTitle={data.access.destination_title}
+                  membershipVerified={data.access.membership_verified}
+                  cooldownSec={cooldownSec}
+                  retrying={retryingAccess}
+                  onOpenAccessUrl={handleOpenAccessUrl}
+                  onRetryAccess={() => void handleRetryAccessLink()}
+                />
+              ) : (
+                <AdvertisementCard
+                  currentStep={currentStep}
+                  stepsCompleted={stepsDone}
+                  adPhase={adPhase}
+                  activeYmid={activeYmid}
+                  statusMessage={statusMessage}
+                  zoneId={data.config.monetag_zone_id}
+                  isPreviewSandbox={data.visitor.is_preview_sandbox}
+                  adminLoggedIn={adminLoggedIn}
+                  onStartStep={() => void handleStartStep()}
+                  onCheckStatus={(ymid) => void pollStatus(ymid)}
+                  onAdminSimulatePostback={(rt) =>
+                    void handleAdminSimulateStepPostback(rt)
+                  }
+                />
               )}
             </div>
-          )}
-        </div>
 
-        {/* Optional Referral Card */}
-        {data.config.referral_enabled && (
-          <div className="rounded-3xl neon-glass p-5 space-y-3">
-            <div className="flex items-center justify-between">
-              <div className="flex items-center gap-2">
-                <Gift className="w-4 h-4 text-sky-400" />
-                <h3 className="text-sm font-semibold text-white">বন্ধুদের আমন্ত্রণ জানান (ঐচ্ছিক)</h3>
-              </div>
-              <span className="text-xs text-slate-400">
-                সফল রেফারেল: {toBengaliDigits(data.referrals.qualified)}
-              </span>
-            </div>
-            <p className="text-xs text-slate-400 leading-relaxed">
-              শেয়ার করা বাধ্যতামূলক নয়। আপনি চাইলে আপনার ব্যক্তিগত রেফারেল লিংকটি বন্ধুদের সাথে শেয়ার করতে পারেন।
-            </p>
-            <div className="flex items-center gap-2">
-              <input
-                type="text"
-                readOnly
-                value={referralLink}
-                className="flex-1 px-3 py-2.5 rounded-xl bg-[#070B16] border border-slate-800 text-xs text-slate-300 font-mono-tabular"
+            {/* Secondary Activity & Referral Column */}
+            <div className="lg:col-span-5 space-y-5">
+              <UserProfileCard
+                firstName={data.visitor.first_name}
+                username={data.visitor.username}
+                stepsCompleted={stepsDone}
+                unlocked={unlocked}
+                revoked={data.visitor.entitlement_revoked}
+                referralEnabled={data.config.referral_enabled}
+                totalReferrals={data.referrals.total}
+                qualifiedReferrals={data.referrals.qualified}
               />
-              <button
-                onClick={() => void handleCopyReferral()}
-                className="min-h-[44px] px-4 rounded-xl bg-sky-500/15 border border-sky-400/30 text-sky-200 text-xs font-medium flex items-center gap-1.5 cursor-pointer shrink-0"
-              >
-                {copiedRef ? <Check className="w-4 h-4" /> : <Copy className="w-4 h-4" />}
-                <span>{copiedRef ? 'কপি হয়েছে' : 'কপি'}</span>
-              </button>
+
+              {data.config.referral_enabled && (
+                <ReferralCard
+                  botUsername={data.config.bot_username}
+                  referralCode={data.visitor.referral_code}
+                  totalReferrals={data.referrals.total}
+                  qualifiedReferrals={data.referrals.qualified}
+                  onCopyLink={(url) => void handleCopyReferral(url)}
+                  onShareLink={(url) => void handleShareReferral(url)}
+                />
+              )}
             </div>
           </div>
-        )}
+        </main>
       </div>
-    </div>
+    </MotionConfig>
   );
 };

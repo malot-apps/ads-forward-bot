@@ -3,6 +3,14 @@ import type { AdminSession } from './types';
 // In-memory auth session state (never stored in localStorage or sessionStorage)
 let currentSession: AdminSession | null = null;
 
+export const API_BASE_URL = (import.meta.env.VITE_API_BASE_URL || '').trim().replace(/\/+$/, '');
+
+export function resolveApiUrl(path: string): string {
+  if (/^https?:\/\//i.test(path)) return path;
+  const normalized = path.startsWith('/') ? path : `/${path}`;
+  return API_BASE_URL ? `${API_BASE_URL}${normalized}` : normalized;
+}
+
 export function setInMemorySession(session: AdminSession | null): void {
   currentSession = session;
 }
@@ -30,7 +38,7 @@ export async function apiFetch<T = unknown>(
     headers.set('X-CSRF-Token', currentSession.csrf_token);
   }
 
-  const res = await fetch(path, {
+  const res = await fetch(resolveApiUrl(path), {
     ...options,
     headers,
   });

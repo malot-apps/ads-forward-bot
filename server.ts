@@ -2,10 +2,45 @@ import 'dotenv/config';
 import express from 'express';
 import fs from 'node:fs';
 import path from 'node:path';
-import { initDatabase } from './server/db.ts';
+import { getSystemSettings, initDatabase } from './server/db.ts';
 import { createApiRouter } from './server/routes.ts';
 import { startPersistentScheduler, stopPersistentScheduler } from './server/scheduler.ts';
 import { startTelegramBotPolling } from './server/telegram.ts';
+
+function isAllowedCorsOrigin(origin: string, reqPath: string): boolean {
+  if (!origin) return false;
+  const configured = (process.env.CORS_ORIGINS || '')
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (configured.includes('*') || configured.includes(origin)) {
+    return true;
+  }
+
+  try {
+    const parsedOrigin = new URL(origin);
+    if (process.env.APP_URL) {
+      if (new URL(process.env.APP_URL).origin === parsedOrigin.origin) return true;
+    }
+    const settings = getSystemSettings();
+    const savedMiniAppUrl = String(settings?.miniapp_url || '').trim();
+    if (savedMiniAppUrl) {
+      if (new URL(savedMiniAppUrl).origin === parsedOrigin.origin) return true;
+    }
+    // Allow Vercel-hosted Mini App frontends to reach HMAC-authenticated /api/miniapp/* endpoints
+    if (
+      reqPath.startsWith('/api/miniapp/') &&
+      parsedOrigin.protocol === 'https:' &&
+      parsedOrigin.hostname.endsWith('.vercel.app')
+    ) {
+      return true;
+    }
+  } catch {
+    return false;
+  }
+
+  return false;
+}
 
 async function bootstrap() {
   initDatabase();
@@ -20,6 +55,26 @@ async function bootstrap() {
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
     res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+    next();
+  });
+
+  // Safe CORS support when Mini App frontend is deployed separately (e.g. Vercel)
+  app.use('/api', (req, res, next) => {
+    const origin = String(req.headers.origin || '');
+    const fullPath = req.originalUrl.split('?')[0];
+    if (origin && isAllowedCorsOrigin(origin, fullPath)) {
+      res.setHeader('Access-Control-Allow-Origin', origin);
+      res.setHeader('Vary', 'Origin');
+      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
+      res.setHeader(
+        'Access-Control-Allow-Headers',
+        'Content-Type, Authorization, X-CSRF-Token, X-Telegram-Init-Data, X-Miniapp-Preview-Token, X-Miniapp-Start-Param'
+      );
+      if (req.method === 'OPTIONS') {
+        res.status(204).end();
+        return;
+      }
+    }
     next();
   });
 

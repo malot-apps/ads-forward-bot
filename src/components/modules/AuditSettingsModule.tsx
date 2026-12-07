@@ -1,14 +1,24 @@
 import React, { useEffect, useState } from 'react';
-import { Bot, RefreshCw, Save } from 'lucide-react';
+import { Bot, KeyRound, RefreshCw, Save, ShieldCheck, Sparkles } from 'lucide-react';
 import { apiFetch } from '../../api';
 import type { AuditLogRecord, SystemSettings } from '../../types';
 
-export const AuditSettingsModule: React.FC = () => {
+interface AuditSettingsModuleProps {
+  onOpenSetupWizard?: () => void;
+}
+
+export const AuditSettingsModule: React.FC<AuditSettingsModuleProps> = ({ onOpenSetupWizard }) => {
   const [settings, setSettings] = useState<SystemSettings | null>(null);
   const [logs, setLogs] = useState<AuditLogRecord[]>([]);
   const [intervalMins, setIntervalMins] = useState(60);
   const [deleteMins, setDeleteMins] = useState(300);
   const [ownerId, setOwnerId] = useState('');
+
+  // Credential rotation states
+  const [newBotToken, setNewBotToken] = useState('');
+  const [currentPassword, setCurrentPassword] = useState('');
+  const [newPassword, setNewPassword] = useState('');
+
   const [feedback, setFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
 
   const loadAll = async () => {
@@ -65,6 +75,49 @@ export const AuditSettingsModule: React.FC = () => {
     }
   };
 
+  const handleRotateBotToken = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!newBotToken.trim()) return;
+    setFeedback(null);
+    try {
+      const res = await apiFetch<{ ok: boolean; bot: { username: string; id: number } }>(
+        '/api/settings/rotate-bot-token',
+        {
+          method: 'POST',
+          body: JSON.stringify({ bot_token: newBotToken.trim() }),
+        }
+      );
+      setNewBotToken('');
+      setFeedback({
+        type: 'ok',
+        text: `Bot token validated via getMe (@${res.bot.username}), encrypted at rest, and rotated.`,
+      });
+      await loadAll();
+    } catch (err) {
+      setFeedback({ type: 'err', text: err instanceof Error ? err.message : 'Bot token rotation failed' });
+    }
+  };
+
+  const handleRotatePassword = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setFeedback(null);
+    try {
+      await apiFetch('/api/settings/rotate-admin-password', {
+        method: 'POST',
+        body: JSON.stringify({
+          current_password: currentPassword,
+          new_password: newPassword,
+        }),
+      });
+      setCurrentPassword('');
+      setNewPassword('');
+      setFeedback({ type: 'ok', text: 'Owner password updated and other sessions invalidated.' });
+      await loadAll();
+    } catch (err) {
+      setFeedback({ type: 'err', text: err instanceof Error ? err.message : 'Password rotation failed' });
+    }
+  };
+
   return (
     <div className="space-y-6">
       {feedback && (
@@ -79,6 +132,7 @@ export const AuditSettingsModule: React.FC = () => {
         </div>
       )}
 
+      {/* System & Bot Settings */}
       <form
         onSubmit={handleSave}
         className="rounded-xl bg-[#0B1120] border border-slate-800/80 p-6 space-y-5"
@@ -87,17 +141,29 @@ export const AuditSettingsModule: React.FC = () => {
           <div>
             <h2 className="text-base font-semibold text-white">System & Bot Configuration</h2>
             <p className="text-xs text-slate-400 mt-0.5">
-              Bot token is strictly read from server environment variables (TELEGRAM_BOT_TOKEN).
+              Credentials are stored encrypted at rest (AES-256-GCM) and never returned in raw form.
             </p>
           </div>
-          <button
-            type="button"
-            onClick={() => void handleVerifyBot()}
-            className="px-4 py-2 rounded-lg bg-sky-500/15 border border-sky-400/30 text-sky-300 text-xs font-medium hover:bg-sky-500/25 flex items-center gap-2 cursor-pointer"
-          >
-            <Bot className="w-4 h-4" />
-            <span>Verify Telegram Bot Connection</span>
-          </button>
+          <div className="flex flex-wrap items-center gap-2">
+            {onOpenSetupWizard && (
+              <button
+                type="button"
+                onClick={onOpenSetupWizard}
+                className="px-3.5 py-2 rounded-lg border border-slate-700 text-slate-200 text-xs font-medium hover:border-sky-400/50 flex items-center gap-1.5 cursor-pointer font-bengali"
+              >
+                <Sparkles className="w-3.5 h-3.5 text-sky-400" />
+                <span>সহজ সেটআপ উইজার্ড</span>
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => void handleVerifyBot()}
+              className="px-4 py-2 rounded-lg bg-sky-500/15 border border-sky-400/30 text-sky-300 text-xs font-medium hover:bg-sky-500/25 flex items-center gap-2 cursor-pointer"
+            >
+              <Bot className="w-4 h-4" />
+              <span>Test Bot (getMe)</span>
+            </button>
+          </div>
         </div>
 
         <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
@@ -139,14 +205,36 @@ export const AuditSettingsModule: React.FC = () => {
           </div>
         </div>
 
-        <div className="flex flex-wrap items-center justify-between gap-4 pt-2 border-t border-slate-800/80 text-xs text-slate-400">
+        {/* Masked security & tenant summary */}
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-3 p-4 rounded-xl bg-[#070B16] border border-slate-800/80 text-xs">
           <div>
-            Bot Secret:{' '}
-            <span className={settings?.bot_token_configured ? 'text-emerald-400' : 'text-amber-400'}>
-              {settings?.bot_token_configured ? 'Configured in Server Env' : 'Not set in Env'}
-            </span>
-            {settings?.bot_username ? ` · @${settings.bot_username}` : ''}
+            <div className="text-slate-400">Telegram Bot Token (Masked)</div>
+            <div className="mt-1 font-mono-tabular text-slate-200">
+              {settings?.bot_token_configured
+                ? `${settings.bot_token_masked} (${settings.bot_token_source === 'env' ? 'Env' : 'Encrypted DB'})`
+                : 'Not configured'}
+            </div>
+            {settings?.bot_username && (
+              <div className="text-sky-400 mt-0.5">@{settings.bot_username}</div>
+            )}
           </div>
+          <div>
+            <div className="text-slate-400">Encryption At Rest</div>
+            <div className="mt-1 text-emerald-300">
+              AES-256-GCM ({settings?.encryption_key_env_configured ? 'ENCRYPTION_KEY Env' : 'Instance Salt Key'})
+            </div>
+          </div>
+          <div>
+            <div className="text-slate-400">Edition & Tenant Isolation</div>
+            <div className="mt-1 text-slate-200">
+              {settings?.tenant
+                ? `${settings.tenant.name} · Plan: ${settings.tenant.plan_tier.toUpperCase()} (Max ${settings.tenant.max_destinations} dest / ${settings.tenant.max_templates} templates)`
+                : 'Independent Free Edition'}
+            </div>
+          </div>
+        </div>
+
+        <div className="flex justify-end pt-1">
           <button
             type="submit"
             className="electric-cta px-5 py-2 rounded-lg text-xs font-medium text-white flex items-center gap-2 cursor-pointer"
@@ -157,6 +245,80 @@ export const AuditSettingsModule: React.FC = () => {
         </div>
       </form>
 
+      {/* Credential Rotation Cards */}
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+        <form
+          onSubmit={handleRotateBotToken}
+          className="rounded-xl bg-[#0B1120] border border-slate-800/80 p-6 space-y-4"
+        >
+          <div className="flex items-center gap-2 border-b border-slate-800 pb-3">
+            <KeyRound className="w-4 h-4 text-sky-400" />
+            <h3 className="text-sm font-semibold text-white">Rotate Telegram Bot Token</h3>
+          </div>
+          {settings?.bot_token_source === 'env' ? (
+            <p className="text-xs text-amber-300">
+              TELEGRAM_BOT_TOKEN is locked via server environment variables. Update .env to rotate it.
+            </p>
+          ) : (
+            <>
+              <p className="text-xs text-slate-400">
+                Enter a new BotFather token to replace the current encrypted token after live{' '}
+                <code className="text-sky-300 font-mono-tabular">getMe</code> verification.
+              </p>
+              <input
+                type="password"
+                value={newBotToken}
+                onChange={(e) => setNewBotToken(e.target.value)}
+                placeholder="123456789:AAH..."
+                className="w-full px-3 py-2 rounded-lg bg-[#070B16] border border-slate-800 text-sm text-white font-mono-tabular focus:outline-none focus:border-sky-400"
+                required
+              />
+              <button
+                type="submit"
+                className="px-4 py-2 rounded-lg bg-sky-500/15 border border-sky-400/30 text-sky-300 text-xs font-medium hover:bg-sky-500/25 cursor-pointer"
+              >
+                Verify & Rotate Bot Token
+              </button>
+            </>
+          )}
+        </form>
+
+        <form
+          onSubmit={handleRotatePassword}
+          className="rounded-xl bg-[#0B1120] border border-slate-800/80 p-6 space-y-4"
+        >
+          <div className="flex items-center gap-2 border-b border-slate-800 pb-3">
+            <ShieldCheck className="w-4 h-4 text-sky-400" />
+            <h3 className="text-sm font-semibold text-white">Rotate Admin Owner Password</h3>
+          </div>
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <input
+              type="password"
+              value={currentPassword}
+              onChange={(e) => setCurrentPassword(e.target.value)}
+              placeholder="Current password"
+              className="w-full px-3 py-2 rounded-lg bg-[#070B16] border border-slate-800 text-sm text-white focus:outline-none focus:border-sky-400"
+              required
+            />
+            <input
+              type="password"
+              value={newPassword}
+              onChange={(e) => setNewPassword(e.target.value)}
+              placeholder="New password (min 8 chars)"
+              className="w-full px-3 py-2 rounded-lg bg-[#070B16] border border-slate-800 text-sm text-white focus:outline-none focus:border-sky-400"
+              required
+            />
+          </div>
+          <button
+            type="submit"
+            className="px-4 py-2 rounded-lg bg-sky-500/15 border border-sky-400/30 text-sky-300 text-xs font-medium hover:bg-sky-500/25 cursor-pointer"
+          >
+            Update Owner Password
+          </button>
+        </form>
+      </div>
+
+      {/* Audit Logs */}
       <div className="rounded-xl bg-[#0B1120] border border-slate-800/80 overflow-hidden">
         <div className="px-6 py-4 border-b border-slate-800/80 flex items-center justify-between">
           <h3 className="text-base font-semibold text-white">Security & Activity Audit Logs</h3>
@@ -202,3 +364,4 @@ export const AuditSettingsModule: React.FC = () => {
     </div>
   );
 };
+

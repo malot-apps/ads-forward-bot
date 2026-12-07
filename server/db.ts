@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -11,19 +12,42 @@ export const DB_PATH = path.join(DATA_DIR, 'telepulse.db');
 
 export const db = new DatabaseSync(DB_PATH);
 
-// High-concurrency SQLite pragmas
+// High-concurrency & low-memory SQLite pragmas (tuned for low-resource VPS)
 db.exec(`
   PRAGMA journal_mode = WAL;
   PRAGMA synchronous = NORMAL;
   PRAGMA busy_timeout = 5000;
   PRAGMA foreign_keys = ON;
   PRAGMA temp_store = MEMORY;
+  PRAGMA cache_size = -8000;
 `);
+
+function ensureColumn(tableName: string, columnName: string, columnDef: string): void {
+  const cols = db.prepare(`PRAGMA table_info(${tableName})`).all() as Array<{ name: string }>;
+  if (!cols.some((c) => c.name === columnName)) {
+    db.exec(`ALTER TABLE ${tableName} ADD COLUMN ${columnName} ${columnDef}`);
+  }
+}
 
 export function initDatabase(): void {
   db.exec(`
+    CREATE TABLE IF NOT EXISTS tenants (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      slug TEXT NOT NULL UNIQUE,
+      name TEXT NOT NULL,
+      plan_tier TEXT NOT NULL DEFAULT 'free' CHECK (plan_tier IN ('free', 'pro', 'enterprise')),
+      status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'suspended')),
+      max_destinations INTEGER NOT NULL DEFAULT 100,
+      max_templates INTEGER NOT NULL DEFAULT 250,
+      max_monthly_posts INTEGER NOT NULL DEFAULT 100000,
+      features_json TEXT NOT NULL DEFAULT '{"auto_posting":true,"mini_app":true,"monetag":true,"referrals":true,"backups":true}',
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
     CREATE TABLE IF NOT EXISTS admin_credentials (
       id INTEGER PRIMARY KEY CHECK (id = 1),
+      tenant_id INTEGER NOT NULL DEFAULT 1 REFERENCES tenants(id) ON DELETE CASCADE,
       username TEXT NOT NULL UNIQUE,
       password_hash TEXT NOT NULL,
       created_at TEXT NOT NULL DEFAULT (datetime('now')),
@@ -32,6 +56,7 @@ export function initDatabase(): void {
 
     CREATE TABLE IF NOT EXISTS admin_sessions (
       id TEXT PRIMARY KEY,
+      tenant_id INTEGER NOT NULL DEFAULT 1,
       token_hash TEXT NOT NULL UNIQUE,
       csrf_token TEXT NOT NULL,
       username TEXT NOT NULL,
@@ -43,10 +68,12 @@ export function initDatabase(): void {
 
     CREATE TABLE IF NOT EXISTS system_settings (
       id INTEGER PRIMARY KEY CHECK (id = 1),
+      tenant_id INTEGER NOT NULL DEFAULT 1 REFERENCES tenants(id) ON DELETE CASCADE,
       global_posting_interval_minutes INTEGER NOT NULL DEFAULT 60,
       global_delete_after_minutes INTEGER NOT NULL DEFAULT 300,
       scheduler_enabled INTEGER NOT NULL DEFAULT 1,
       telegram_owner_id TEXT NOT NULL DEFAULT '',
+      telegram_bot_token_enc TEXT NOT NULL DEFAULT '',
       bot_username TEXT NOT NULL DEFAULT '',
       miniapp_url TEXT NOT NULL DEFAULT '',
       miniapp_title TEXT NOT NULL DEFAULT 'প্রিমিয়াম অ্যাক্সেস পোর্টাল',
@@ -54,16 +81,21 @@ export function initDatabase(): void {
       monetag_zone_id TEXT NOT NULL DEFAULT '',
       monetag_sdk_url TEXT NOT NULL DEFAULT '//libtl.com/sdk.js',
       monetag_postback_secret TEXT NOT NULL DEFAULT '',
+      monetag_postback_secret_enc TEXT NOT NULL DEFAULT '',
       require_postback_secret INTEGER NOT NULL DEFAULT 0,
       global_access_url TEXT NOT NULL DEFAULT '',
       access_cooldown_minutes INTEGER NOT NULL DEFAULT 5,
       referral_enabled INTEGER NOT NULL DEFAULT 1,
       require_init_data_in_prod INTEGER NOT NULL DEFAULT 1,
+      setup_completed INTEGER NOT NULL DEFAULT 0,
+      setup_step INTEGER NOT NULL DEFAULT 1,
+      instance_key_salt TEXT NOT NULL DEFAULT '',
       updated_at TEXT NOT NULL DEFAULT (datetime('now'))
     );
 
     CREATE TABLE IF NOT EXISTS destinations (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
+      tenant_id INTEGER NOT NULL DEFAULT 1,
       chat_id TEXT NOT NULL UNIQUE,
       title TEXT NOT NULL,
       type TEXT NOT NULL CHECK (type IN ('group', 'channel')),
@@ -81,6 +113,7 @@ export function initDatabase(): void {
 
     CREATE TABLE IF NOT EXISTS templates (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
+      tenant_id INTEGER NOT NULL DEFAULT 1,
       name TEXT NOT NULL,
       title TEXT NOT NULL,
       caption TEXT NOT NULL DEFAULT '',
@@ -97,6 +130,7 @@ export function initDatabase(): void {
 
     CREATE TABLE IF NOT EXISTS main_posts (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
+      tenant_id INTEGER NOT NULL DEFAULT 1,
       destination_id INTEGER NOT NULL UNIQUE REFERENCES destinations(id) ON DELETE CASCADE,
       title TEXT NOT NULL,
       body TEXT NOT NULL DEFAULT '',
@@ -112,6 +146,7 @@ export function initDatabase(): void {
 
     CREATE TABLE IF NOT EXISTS posting_queue (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
+      tenant_id INTEGER NOT NULL DEFAULT 1,
       destination_id INTEGER NOT NULL REFERENCES destinations(id) ON DELETE CASCADE,
       template_id INTEGER REFERENCES templates(id) ON DELETE SET NULL,
       job_type TEXT NOT NULL CHECK (job_type IN ('auto_post', 'delete_post')),
@@ -130,6 +165,7 @@ export function initDatabase(): void {
 
     CREATE TABLE IF NOT EXISTS posting_history (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
+      tenant_id INTEGER NOT NULL DEFAULT 1,
       destination_id INTEGER NOT NULL REFERENCES destinations(id) ON DELETE CASCADE,
       template_id INTEGER REFERENCES templates(id) ON DELETE SET NULL,
       template_name TEXT NOT NULL DEFAULT '',
@@ -143,6 +179,7 @@ export function initDatabase(): void {
 
     CREATE TABLE IF NOT EXISTS visitors (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
+      tenant_id INTEGER NOT NULL DEFAULT 1,
       telegram_user_id TEXT NOT NULL UNIQUE,
       username TEXT NOT NULL DEFAULT '',
       first_name TEXT NOT NULL DEFAULT '',
@@ -162,6 +199,7 @@ export function initDatabase(): void {
 
     CREATE TABLE IF NOT EXISTS ad_sessions (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
+      tenant_id INTEGER NOT NULL DEFAULT 1,
       ymid TEXT NOT NULL UNIQUE,
       telegram_user_id TEXT NOT NULL REFERENCES visitors(telegram_user_id) ON DELETE CASCADE,
       step_number INTEGER NOT NULL CHECK (step_number IN (1, 2, 3)),
@@ -175,6 +213,7 @@ export function initDatabase(): void {
 
     CREATE TABLE IF NOT EXISTS postback_events (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
+      tenant_id INTEGER NOT NULL DEFAULT 1,
       ymid TEXT NOT NULL,
       event_type TEXT NOT NULL DEFAULT '',
       reward_event_type TEXT NOT NULL DEFAULT '',
@@ -190,6 +229,7 @@ export function initDatabase(): void {
 
     CREATE TABLE IF NOT EXISTS referrals (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
+      tenant_id INTEGER NOT NULL DEFAULT 1,
       referrer_user_id TEXT NOT NULL REFERENCES visitors(telegram_user_id) ON DELETE CASCADE,
       referred_user_id TEXT NOT NULL UNIQUE REFERENCES visitors(telegram_user_id) ON DELETE CASCADE,
       status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'qualified')),
@@ -199,6 +239,7 @@ export function initDatabase(): void {
 
     CREATE TABLE IF NOT EXISTS audit_logs (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
+      tenant_id INTEGER NOT NULL DEFAULT 1,
       actor TEXT NOT NULL,
       action TEXT NOT NULL,
       resource_type TEXT NOT NULL,
@@ -215,17 +256,63 @@ export function initDatabase(): void {
     CREATE INDEX IF NOT EXISTS idx_audit_created ON audit_logs(created_at DESC);
   `);
 
+  // Ensure default Free Edition tenant exists (SaaS-ready single-tenant baseline)
+  db.prepare(`
+    INSERT OR IGNORE INTO tenants (id, slug, name, plan_tier, status)
+    VALUES (1, 'default', 'Default Independent Installation', 'free', 'active')
+  `).run();
+
+  // Safe forward migrations for pre-existing databases
+  for (const tbl of [
+    'admin_credentials',
+    'admin_sessions',
+    'system_settings',
+    'destinations',
+    'templates',
+    'main_posts',
+    'posting_queue',
+    'posting_history',
+    'visitors',
+    'ad_sessions',
+    'postback_events',
+    'referrals',
+    'audit_logs',
+  ]) {
+    ensureColumn(tbl, 'tenant_id', 'INTEGER NOT NULL DEFAULT 1');
+  }
+  ensureColumn('system_settings', 'telegram_bot_token_enc', "TEXT NOT NULL DEFAULT ''");
+  ensureColumn('system_settings', 'monetag_postback_secret_enc', "TEXT NOT NULL DEFAULT ''");
+  ensureColumn('system_settings', 'setup_completed', 'INTEGER NOT NULL DEFAULT 0');
+  ensureColumn('system_settings', 'setup_step', 'INTEGER NOT NULL DEFAULT 1');
+  ensureColumn('system_settings', 'instance_key_salt', "TEXT NOT NULL DEFAULT ''");
+
   // Ensure default singleton system_settings row exists
+  const initialSalt = crypto.randomBytes(16).toString('hex');
   db.prepare(`
     INSERT OR IGNORE INTO system_settings (
-      id, telegram_owner_id, miniapp_url, monetag_zone_id, monetag_postback_secret
-    ) VALUES (1, ?, ?, ?, ?)
+      id, tenant_id, telegram_owner_id, miniapp_url, monetag_zone_id, monetag_postback_secret, instance_key_salt
+    ) VALUES (1, 1, ?, ?, ?, ?, ?)
   `).run(
     process.env.TELEGRAM_OWNER_ID || '',
     process.env.MINIAPP_URL || (process.env.APP_URL ? `${process.env.APP_URL.replace(/\/$/, '')}/miniapp` : ''),
     process.env.MONETAG_ZONE_ID || '',
-    process.env.MONETAG_POSTBACK_SECRET || ''
+    process.env.MONETAG_POSTBACK_SECRET || '',
+    initialSalt
   );
+
+  // Backfill instance_key_salt if upgrading an older database row
+  const curRow = db.prepare('SELECT instance_key_salt FROM system_settings WHERE id = 1').get() as
+    | { instance_key_salt?: string }
+    | undefined;
+  if (curRow && !curRow.instance_key_salt) {
+    db.prepare('UPDATE system_settings SET instance_key_salt = ? WHERE id = 1').run(initialSalt);
+  }
+
+  // If pre-existing DB already has an admin claimed AND bot/monetag configured via env, preserve setup_completed
+  const existingAdmin = db.prepare('SELECT id FROM admin_credentials WHERE id = 1').get();
+  if (existingAdmin && process.env.TELEGRAM_BOT_TOKEN) {
+    db.prepare('UPDATE system_settings SET setup_completed = 1 WHERE id = 1 AND setup_completed = 0').run();
+  }
 
   // Recover any stale locks after process/VPS restart
   db.prepare(`
@@ -241,18 +328,22 @@ export function writeAuditLog(
   resourceType: string,
   resourceId = '',
   details: Record<string, unknown> = {},
-  ipAddress = ''
+  ipAddress = '',
+  tenantId = 1
 ): void {
   try {
     db.prepare(`
-      INSERT INTO audit_logs (actor, action, resource_type, resource_id, details_json, ip_address)
-      VALUES (?, ?, ?, ?, ?, ?)
-    `).run(actor, action, resourceType, String(resourceId), JSON.stringify(details), ipAddress);
+      INSERT INTO audit_logs (tenant_id, actor, action, resource_type, resource_id, details_json, ip_address)
+      VALUES (?, ?, ?, ?, ?, ?, ?)
+    `).run(tenantId, actor, action, resourceType, String(resourceId), JSON.stringify(details), ipAddress);
   } catch {
     // Non-fatal logging failure
   }
 }
 
-export function getSystemSettings(): Record<string, unknown> {
-  return db.prepare('SELECT * FROM system_settings WHERE id = 1').get() as Record<string, unknown>;
+export function getSystemSettings(tenantId = 1): Record<string, unknown> {
+  return db.prepare('SELECT * FROM system_settings WHERE tenant_id = ? ORDER BY id ASC LIMIT 1').get(tenantId) as Record<
+    string,
+    unknown
+  >;
 }

@@ -1,12 +1,13 @@
 import asyncio
 import logging
-from aiogram import Bot, Dispatcher, F
+from aiogram import Bot, Dispatcher
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
 from aiogram.filters import Command
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, Message, WebAppInfo
 from sqlalchemy import func, select
 from app.core.config import settings
+from app.core.security import decrypt_secret
 from app.db.models import Destination, PostingQueue, SystemSetting, Visitor
 from app.db.session import AsyncSessionLocal
 
@@ -14,10 +15,26 @@ logging.basicConfig(level=logging.INFO)
 dp = Dispatcher()
 
 
-def is_owner(message: Message) -> bool:
-    if not message.from_user or not settings.telegram_owner_id:
+async def resolve_bot_credentials() -> tuple[str, str]:
+    token = settings.telegram_bot_token.strip()
+    owner_id = settings.telegram_owner_id.strip()
+    async with AsyncSessionLocal() as db:
+        sys_cfg = (await db.execute(select(SystemSetting).where(SystemSetting.id == 1))).scalar_one_or_none()
+        if sys_cfg:
+            if not token and sys_cfg.telegram_bot_token_enc:
+                token = decrypt_secret(sys_cfg.telegram_bot_token_enc)
+            if not owner_id and sys_cfg.telegram_owner_id:
+                owner_id = sys_cfg.telegram_owner_id.strip()
+    return token, owner_id
+
+
+async def is_owner(message: Message) -> bool:
+    if not message.from_user:
         return False
-    return str(message.from_user.id) == str(settings.telegram_owner_id).strip()
+    _, owner_id = await resolve_bot_credentials()
+    if not owner_id:
+        return False
+    return str(message.from_user.id) == owner_id
 
 
 @dp.message(Command('start'))
@@ -42,7 +59,7 @@ async def cmd_start(message: Message) -> None:
 
 @dp.message(Command('status'))
 async def cmd_status(message: Message) -> None:
-    if not is_owner(message):
+    if not await is_owner(message):
         await message.answer('Unauthorized: Owner access only.')
         return
     async with AsyncSessionLocal() as db:
@@ -60,7 +77,7 @@ async def cmd_status(message: Message) -> None:
 
 @dp.message(Command('pause'))
 async def cmd_pause(message: Message) -> None:
-    if not is_owner(message):
+    if not await is_owner(message):
         return
     async with AsyncSessionLocal() as db:
         sys_cfg = (await db.execute(select(SystemSetting).where(SystemSetting.id == 1))).scalar_one_or_none()
@@ -72,7 +89,7 @@ async def cmd_pause(message: Message) -> None:
 
 @dp.message(Command('resume'))
 async def cmd_resume(message: Message) -> None:
-    if not is_owner(message):
+    if not await is_owner(message):
         return
     async with AsyncSessionLocal() as db:
         sys_cfg = (await db.execute(select(SystemSetting).where(SystemSetting.id == 1))).scalar_one_or_none()
@@ -83,10 +100,15 @@ async def cmd_resume(message: Message) -> None:
 
 
 async def main() -> None:
-    if not settings.telegram_bot_token:
-        raise RuntimeError('TELEGRAM_BOT_TOKEN is not configured.')
+    token = ''
+    while not token:
+        token, _ = await resolve_bot_credentials()
+        if not token:
+            logging.info('Waiting for Telegram Bot Token via Setup Wizard or .env...')
+            await asyncio.sleep(15)
+
     bot = Bot(
-        token=settings.telegram_bot_token,
+        token=token,
         default=DefaultBotProperties(parse_mode=ParseMode.HTML),
     )
     await dp.start_polling(bot)
@@ -94,3 +116,4 @@ async def main() -> None:
 
 if __name__ == '__main__':
     asyncio.run(main())
+

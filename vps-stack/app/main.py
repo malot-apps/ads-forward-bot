@@ -5,8 +5,8 @@ from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.config import settings
-from app.core.security import verify_telegram_init_data
-from app.db.models import AdSession, PostbackEvent, Referral, SystemSetting, Visitor
+from app.core.security import decrypt_secret, mask_secret, verify_telegram_init_data
+from app.db.models import AdSession, AdminCredential, PostbackEvent, Referral, SystemSetting, Visitor
 from app.db.session import get_db
 
 app = FastAPI(title='TelePulse Automation API', version='1.0.0')
@@ -15,6 +15,25 @@ app = FastAPI(title='TelePulse Automation API', version='1.0.0')
 @app.get('/api/health')
 async def health():
     return {'status': 'ok', 'timestamp': datetime.now(timezone.utc).isoformat()}
+
+
+@app.get('/api/setup/status')
+async def setup_status(db: AsyncSession = Depends(get_db)):
+    admin = (await db.execute(select(AdminCredential).where(AdminCredential.id == 1))).scalar_one_or_none()
+    sys_cfg = (await db.execute(select(SystemSetting).where(SystemSetting.id == 1))).scalar_one_or_none()
+    bot_token = settings.telegram_bot_token or (decrypt_secret(sys_cfg.telegram_bot_token_enc) if sys_cfg else '')
+    monetag_secret = settings.monetag_postback_secret or (
+        decrypt_secret(sys_cfg.monetag_postback_secret_enc) if sys_cfg and sys_cfg.monetag_postback_secret_enc else (sys_cfg.monetag_postback_secret if sys_cfg else '')
+    )
+    return {
+        'setup_completed': bool(sys_cfg.setup_completed) if sys_cfg else False,
+        'admin_claimed': bool(admin or (settings.admin_username and settings.admin_password)),
+        'bot_configured': bool(bot_token),
+        'bot_token_masked': mask_secret(bot_token, 6, 4) if bot_token else '',
+        'monetag_secret_set': bool(monetag_secret),
+        'monetag_secret_masked': mask_secret(monetag_secret, 4, 4) if monetag_secret else '',
+        'encryption_key_env_configured': bool(settings.encryption_key),
+    }
 
 
 @app.get('/api/monetag/postback')
@@ -26,8 +45,13 @@ async def monetag_postback(
     db: AsyncSession = Depends(get_db),
 ):
     ip = request.client.host if request.client else ''
-    if settings.monetag_postback_secret:
-        if not secret or not hmac.compare_digest(secret, settings.monetag_postback_secret):
+    sys_cfg = (await db.execute(select(SystemSetting).where(SystemSetting.id == 1))).scalar_one_or_none()
+    configured_secret = settings.monetag_postback_secret or (
+        decrypt_secret(sys_cfg.monetag_postback_secret_enc) if sys_cfg and sys_cfg.monetag_postback_secret_enc else (sys_cfg.monetag_postback_secret if sys_cfg else '')
+    )
+
+    if configured_secret:
+        if not secret or not hmac.compare_digest(secret, configured_secret):
             db.add(PostbackEvent(ymid=ymid, reward_event_type=reward_event_type, accepted=False, rejection_reason='Invalid secret', source_ip=ip))
             await db.commit()
             raise HTTPException(status_code=403, detail='Invalid postback secret')
@@ -71,7 +95,9 @@ async def create_ad_session(
     x_telegram_init_data: str = Header(''),
     db: AsyncSession = Depends(get_db),
 ):
-    tg_user = verify_telegram_init_data(x_telegram_init_data)
+    sys_cfg = (await db.execute(select(SystemSetting).where(SystemSetting.id == 1))).scalar_one_or_none()
+    bot_token = settings.telegram_bot_token or (decrypt_secret(sys_cfg.telegram_bot_token_enc) if sys_cfg else '')
+    tg_user = verify_telegram_init_data(x_telegram_init_data, bot_token_override=bot_token)
     if not tg_user:
         raise HTTPException(status_code=401, detail='Invalid Telegram initData')
     uid = str(tg_user['id'])
@@ -88,3 +114,4 @@ async def create_ad_session(
     db.add(AdSession(ymid=ymid, telegram_user_id=uid, step_number=next_step, status='created'))
     await db.commit()
     return {'ymid': ymid, 'step_number': next_step}
+

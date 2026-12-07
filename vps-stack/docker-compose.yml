@@ -2,6 +2,15 @@ services:
   postgres:
     image: postgres:16-alpine
     restart: unless-stopped
+    mem_limit: 256m
+    command:
+      - "postgres"
+      - "-c"
+      - "shared_buffers=128MB"
+      - "-c"
+      - "work_mem=4MB"
+      - "-c"
+      - "max_connections=50"
     environment:
       POSTGRES_DB: ${POSTGRES_DB:-telepulse}
       POSTGRES_USER: ${POSTGRES_USER:-telepulse_app}
@@ -17,7 +26,8 @@ services:
   redis:
     image: redis:7-alpine
     restart: unless-stopped
-    command: ["redis-server", "--appendonly", "yes"]
+    mem_limit: 96m
+    command: ["redis-server", "--appendonly", "yes", "--maxmemory", "64mb", "--maxmemory-policy", "allkeys-lru"]
     volumes:
       - redis_data:/data
     healthcheck:
@@ -29,6 +39,7 @@ services:
   api:
     build: .
     restart: unless-stopped
+    mem_limit: 256m
     env_file: ../.env
     depends_on:
       postgres:
@@ -36,7 +47,7 @@ services:
       redis:
         condition: service_healthy
     command: >
-      sh -c "alembic upgrade head && uvicorn app.main:app --host 0.0.0.0 --port 8000 --workers 2"
+      sh -c "alembic upgrade head && uvicorn app.main:app --host 0.0.0.0 --port 8000 --workers ${UVICORN_WORKERS:-1}"
     healthcheck:
       test: ["CMD", "curl", "-f", "http://localhost:8000/api/health"]
       interval: 15s
@@ -46,6 +57,7 @@ services:
   worker:
     build: .
     restart: unless-stopped
+    mem_limit: 192m
     env_file: ../.env
     depends_on:
       postgres:
@@ -57,6 +69,7 @@ services:
   bot:
     build: .
     restart: unless-stopped
+    mem_limit: 160m
     env_file: ../.env
     depends_on:
       postgres:
@@ -68,6 +81,7 @@ services:
   nginx:
     image: nginx:1.27-alpine
     restart: unless-stopped
+    mem_limit: 64m
     ports:
       - "80:80"
       - "443:443"
@@ -81,3 +95,4 @@ services:
 volumes:
   pg_data:
   redis_data:
+

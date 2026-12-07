@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { ShieldCheck, Lock, ArrowRight, AlertCircle } from 'lucide-react';
+import { Lock, ArrowRight, AlertCircle } from 'lucide-react';
 import { apiFetch, setInMemorySession } from '../api';
 import type { AdminSession, AuthStatus } from '../types';
 
@@ -11,11 +11,8 @@ interface AuthGateProps {
 export const AuthGate: React.FC<AuthGateProps> = ({ authStatus, onAuthenticated }) => {
   const [username, setUsername] = useState(authStatus.username_hint || '');
   const [password, setPassword] = useState('');
-  const [confirmPassword, setConfirmPassword] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState('');
-
-  const isSetup = authStatus.needs_setup;
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -24,19 +21,10 @@ export const AuthGate: React.FC<AuthGateProps> = ({ authStatus, onAuthenticated 
       setError('Username and password are required.');
       return;
     }
-    if (isSetup && password.length < 8) {
-      setError('Owner password must be at least 8 characters.');
-      return;
-    }
-    if (isSetup && password !== confirmPassword) {
-      setError('Passwords do not match.');
-      return;
-    }
 
     setSubmitting(true);
     try {
-      const endpoint = isSetup ? '/api/auth/setup' : '/api/auth/login';
-      const session = await apiFetch<AdminSession>(endpoint, {
+      const session = await apiFetch<AdminSession>('/api/auth/login', {
         method: 'POST',
         body: JSON.stringify({ username: username.trim(), password }),
       });
@@ -51,7 +39,6 @@ export const AuthGate: React.FC<AuthGateProps> = ({ authStatus, onAuthenticated 
 
   return (
     <div className="min-h-screen bg-[#050811] text-slate-100 flex items-center justify-center p-6 relative overflow-hidden">
-      {/* Subtle electric blue radial aura */}
       <div
         className="pointer-events-none absolute -top-40 left-1/2 -translate-x-1/2 w-[720px] h-[420px] rounded-full opacity-25 blur-[120px]"
         style={{ background: 'radial-gradient(circle, #0ea5e9 0%, #1d4ed8 45%, transparent 75%)' }}
@@ -60,14 +47,14 @@ export const AuthGate: React.FC<AuthGateProps> = ({ authStatus, onAuthenticated 
       <div className="w-full max-w-md relative z-10">
         <div className="mb-8 text-center">
           <div className="inline-flex items-center justify-center w-12 h-12 rounded-xl bg-sky-500/10 border border-sky-400/25 text-sky-400 mb-4 neon-border-glow">
-            {isSetup ? <ShieldCheck className="w-6 h-6" /> : <Lock className="w-6 h-6" />}
+            <Lock className="w-6 h-6" />
           </div>
           <h1 className="text-2xl font-semibold tracking-tight text-white">
             TelePulse Admin Console
           </h1>
-          <p className="text-sm text-slate-400 mt-1.5">
-            {isSetup
-              ? 'First-run setup: claim the single owner administrator account.'
+          <p className="text-sm text-slate-400 mt-1.5 font-bengali">
+            {!authStatus.setup_completed
+              ? 'সেটআপ সম্পন্ন করতে আপনার অ্যাডমিন ইউজারনেম ও পাসওয়ার্ড দিয়ে লগইন করুন।'
               : 'Private owner authentication required to access automation controls.'}
           </p>
         </div>
@@ -104,38 +91,21 @@ export const AuthGate: React.FC<AuthGateProps> = ({ authStatus, onAuthenticated 
             </label>
             <input
               type="password"
-              autoComplete={isSetup ? 'new-password' : 'current-password'}
+              autoComplete="current-password"
               value={password}
               onChange={(e) => setPassword(e.target.value)}
-              placeholder={isSetup ? 'Minimum 8 characters' : 'Enter owner password'}
+              placeholder="Enter owner password"
               className="w-full px-3.5 py-2.5 rounded-xl bg-[#070B16] border border-slate-800 text-slate-100 placeholder-slate-500 text-sm focus:outline-none focus:border-sky-400 focus:ring-1 focus:ring-sky-400/40 transition-colors"
               required
             />
           </div>
-
-          {isSetup && (
-            <div>
-              <label className="block text-xs font-medium text-slate-300 mb-1.5">
-                Confirm Password
-              </label>
-              <input
-                type="password"
-                autoComplete="new-password"
-                value={confirmPassword}
-                onChange={(e) => setConfirmPassword(e.target.value)}
-                placeholder="Re-enter owner password"
-                className="w-full px-3.5 py-2.5 rounded-xl bg-[#070B16] border border-slate-800 text-slate-100 placeholder-slate-500 text-sm focus:outline-none focus:border-sky-400 focus:ring-1 focus:ring-sky-400/40 transition-colors"
-                required
-              />
-            </div>
-          )}
 
           <button
             type="submit"
             disabled={submitting}
             className="w-full electric-cta text-white font-medium text-sm py-3 px-4 rounded-xl flex items-center justify-center gap-2 transition-all disabled:opacity-50 cursor-pointer"
           >
-            <span>{submitting ? 'Authenticating...' : isSetup ? 'Claim Owner Account' : 'Sign In to Dashboard'}</span>
+            <span>{submitting ? 'Authenticating...' : 'Sign In to Dashboard'}</span>
             <ArrowRight className="w-4 h-4" />
           </button>
 
@@ -148,3 +118,4 @@ export const AuthGate: React.FC<AuthGateProps> = ({ authStatus, onAuthenticated 
     </div>
   );
 };
+

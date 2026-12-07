@@ -11,6 +11,65 @@ export function getSessionSecret(): string {
     : EPHEMERAL_SESSION_SECRET;
 }
 
+export function isEncryptionKeyEnvConfigured(): boolean {
+  return Boolean(process.env.ENCRYPTION_KEY && process.env.ENCRYPTION_KEY.trim().length >= 16);
+}
+
+function getEncryptionKeyBytes(): Buffer {
+  const envKey = (process.env.ENCRYPTION_KEY || '').trim();
+  if (envKey.length >= 16) {
+    return crypto.createHash('sha256').update(envKey).digest();
+  }
+  // Preview/local fallback bound to installation salt in DB when ENCRYPTION_KEY env var is not yet set
+  const row = db.prepare('SELECT instance_key_salt FROM system_settings WHERE id = 1').get() as
+    | { instance_key_salt?: string }
+    | undefined;
+  const salt = row?.instance_key_salt || 'telepulse-local-install';
+  return crypto.scryptSync(`telepulse:${salt}`, 'telepulse-at-rest-v1', 32);
+}
+
+export function encryptSecret(plaintext: string): string {
+  const clean = plaintext.trim();
+  if (!clean) return '';
+  const key = getEncryptionKeyBytes();
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
+  const encrypted = Buffer.concat([cipher.update(clean, 'utf8'), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  return `enc:v1:${iv.toString('base64url')}:${tag.toString('base64url')}:${encrypted.toString('base64url')}`;
+}
+
+export function decryptSecret(stored: string): string {
+  if (!stored) return '';
+  if (!stored.startsWith('enc:v1:')) {
+    return stored;
+  }
+  const parts = stored.split(':');
+  if (parts.length !== 5) return '';
+  try {
+    const [, , ivB64, tagB64, dataB64] = parts;
+    const key = getEncryptionKeyBytes();
+    const iv = Buffer.from(ivB64, 'base64url');
+    const tag = Buffer.from(tagB64, 'base64url');
+    const ciphertext = Buffer.from(dataB64, 'base64url');
+    const decipher = crypto.createDecipheriv('aes-256-gcm', key, iv);
+    decipher.setAuthTag(tag);
+    const decrypted = Buffer.concat([decipher.update(ciphertext), decipher.final()]);
+    return decrypted.toString('utf8');
+  } catch {
+    return '';
+  }
+}
+
+export function maskSecret(secret: string, visiblePrefix = 6, visibleSuffix = 4): string {
+  const clean = secret.trim();
+  if (!clean) return '';
+  if (clean.length <= visiblePrefix + visibleSuffix) {
+    return '••••••';
+  }
+  return `${clean.slice(0, visiblePrefix)}••••••••${clean.slice(-visibleSuffix)}`;
+}
+
 export function hashPassword(password: string): string {
   const salt = crypto.randomBytes(16).toString('hex');
   const derived = crypto.scryptSync(password, salt, 64, { N: 16384, r: 8, p: 1 }).toString('hex');
@@ -79,12 +138,18 @@ export function isEnvAdminConfigured(): boolean {
 
 export function getAuthStatus(): {
   needs_setup: boolean;
+  setup_completed: boolean;
+  admin_claimed: boolean;
   env_configured: boolean;
   username_hint?: string;
 } {
+  const settings = getSystemSettings();
+  const setupCompleted = Number(settings?.setup_completed || 0) === 1;
   if (isEnvAdminConfigured()) {
     return {
-      needs_setup: false,
+      needs_setup: !setupCompleted,
+      setup_completed: setupCompleted,
+      admin_claimed: true,
       env_configured: true,
       username_hint: process.env.ADMIN_USERNAME,
     };
@@ -93,7 +158,9 @@ export function getAuthStatus(): {
     | { username: string }
     | undefined;
   return {
-    needs_setup: !existing,
+    needs_setup: !existing || !setupCompleted,
+    setup_completed: setupCompleted,
+    admin_claimed: Boolean(existing),
     env_configured: false,
     username_hint: existing?.username,
   };
@@ -214,13 +281,26 @@ export interface TelegramInitUser {
   is_preview_sandbox?: boolean;
 }
 
+export function getEffectiveMonetagSecret(settings: Record<string, unknown>): string {
+  const envSec = (process.env.MONETAG_POSTBACK_SECRET || '').trim();
+  if (envSec) return envSec;
+  const enc = String(settings?.monetag_postback_secret_enc || '').trim();
+  if (enc) {
+    const dec = decryptSecret(enc);
+    if (dec) return dec;
+  }
+  return String(settings?.monetag_postback_secret || '').trim();
+}
+
 export function verifyTelegramInitData(initData: string): {
   valid: boolean;
   user?: TelegramInitUser;
   reason?: string;
 } {
-  const botToken = process.env.TELEGRAM_BOT_TOKEN || '';
   const settings = getSystemSettings();
+  const botToken =
+    (process.env.TELEGRAM_BOT_TOKEN || '').trim() ||
+    decryptSecret(String(settings?.telegram_bot_token_enc || '').trim());
   const requireInitData = Boolean(settings.require_init_data_in_prod);
 
   if (!initData) {
@@ -239,7 +319,7 @@ export function verifyTelegramInitData(initData: string): {
   }
 
   if (!botToken) {
-    return { valid: false, reason: 'TELEGRAM_BOT_TOKEN is not configured on server' };
+    return { valid: false, reason: 'Telegram Bot Token is not configured on server' };
   }
 
   const authDateStr = params.get('auth_date');

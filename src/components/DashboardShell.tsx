@@ -37,6 +37,7 @@ interface DashboardShellProps {
   username: string;
   onLogout: () => void;
   onOpenMiniAppPreview: () => void;
+  onOpenSetupWizard?: () => void;
 }
 
 const NAV_ITEMS: Array<{ id: DashboardModuleId; label: string; icon: React.ComponentType<{ className?: string }> }> = [
@@ -59,6 +60,7 @@ export const DashboardShell: React.FC<DashboardShellProps> = ({
   username,
   onLogout,
   onOpenMiniAppPreview,
+  onOpenSetupWizard,
 }) => {
   const [activeModule, setActiveModule] = useState<DashboardModuleId>('overview');
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
@@ -95,7 +97,7 @@ export const DashboardShell: React.FC<DashboardShellProps> = ({
       case 'history':
         return <PostingHistoryModule />;
       case 'audit_settings':
-        return <AuditSettingsModule />;
+        return <AuditSettingsModule onOpenSetupWizard={onOpenSetupWizard} />;
       case 'backup':
         return <BackupRestoreModule />;
       default:

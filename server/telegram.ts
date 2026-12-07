@@ -1,4 +1,5 @@
 import { db, getSystemSettings, writeAuditLog } from './db.ts';
+import { decryptSecret } from './security.ts';
 
 export interface InlineButtonItem {
   text: string;
@@ -19,19 +20,24 @@ export class TelegramApiError extends Error {
 }
 
 export function getBotToken(): string {
-  return (process.env.TELEGRAM_BOT_TOKEN || '').trim();
+  const envToken = (process.env.TELEGRAM_BOT_TOKEN || '').trim();
+  if (envToken) return envToken;
+  const settings = getSystemSettings();
+  const enc = String(settings?.telegram_bot_token_enc || '').trim();
+  return enc ? decryptSecret(enc) : '';
 }
 
-export async function callTelegramApi<T = unknown>(
+export async function callTelegramApiWithToken<T = unknown>(
+  token: string,
   method: string,
   payload: Record<string, unknown> = {}
 ): Promise<T> {
-  const token = getBotToken();
-  if (!token) {
-    throw new TelegramApiError('TELEGRAM_BOT_TOKEN is not configured in environment variables.', 400);
+  const cleanToken = token.trim();
+  if (!cleanToken) {
+    throw new TelegramApiError('Telegram Bot Token is not configured.', 400);
   }
 
-  const url = `https://api.telegram.org/bot${token}/${method}`;
+  const url = `https://api.telegram.org/bot${cleanToken}/${method}`;
   const res = await fetch(url, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -57,6 +63,13 @@ export async function callTelegramApi<T = unknown>(
   }
 
   return data.result as T;
+}
+
+export async function callTelegramApi<T = unknown>(
+  method: string,
+  payload: Record<string, unknown> = {}
+): Promise<T> {
+  return callTelegramApiWithToken<T>(getBotToken(), method, payload);
 }
 
 export function escapeHtml(str: string): string {

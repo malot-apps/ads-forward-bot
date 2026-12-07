@@ -1,13 +1,16 @@
 import React, { useEffect, useState } from 'react';
-import { Check, Copy, FlaskConical, Save, ShieldCheck } from 'lucide-react';
+import { Check, Copy, FlaskConical, KeyRound, Save, ShieldCheck } from 'lucide-react';
 import { apiFetch } from '../../api';
 import type { SystemSettings } from '../../types';
 
 export const MonetagModule: React.FC = () => {
   const [zoneId, setZoneId] = useState('');
   const [sdkUrl, setSdkUrl] = useState('//libtl.com/sdk.js');
-  const [postbackSecret, setPostbackSecret] = useState('');
-  const [requireSecret, setRequireSecret] = useState(false);
+  const [secretMasked, setSecretMasked] = useState('');
+  const [secretSet, setSecretSet] = useState(false);
+  const [newPostbackSecret, setNewPostbackSecret] = useState('');
+  const [revealedSecretOnce, setRevealedSecretOnce] = useState('');
+  const [requireSecret, setRequireSecret] = useState(true);
   const [copied, setCopied] = useState(false);
 
   const [testYmid, setTestYmid] = useState('');
@@ -15,22 +18,29 @@ export const MonetagModule: React.FC = () => {
   const [saving, setSaving] = useState(false);
   const [feedback, setFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
 
+  const loadSettings = async () => {
+    try {
+      const s = await apiFetch<SystemSettings>('/api/settings');
+      setZoneId(s.monetag_zone_id || '');
+      setSdkUrl(s.monetag_sdk_url || '//libtl.com/sdk.js');
+      setSecretMasked(s.monetag_postback_secret_masked || '');
+      setSecretSet(Boolean(s.monetag_secret_set));
+      setRequireSecret(s.require_postback_secret === 1);
+    } catch (err) {
+      setFeedback({ type: 'err', text: err instanceof Error ? err.message : 'Failed to load Monetag config' });
+    }
+  };
+
   useEffect(() => {
-    void (async () => {
-      try {
-        const s = await apiFetch<SystemSettings>('/api/settings');
-        setZoneId(s.monetag_zone_id || '');
-        setSdkUrl(s.monetag_sdk_url || '//libtl.com/sdk.js');
-        setPostbackSecret(s.monetag_postback_secret || '');
-        setRequireSecret(s.require_postback_secret === 1);
-      } catch (err) {
-        setFeedback({ type: 'err', text: err instanceof Error ? err.message : 'Failed to load Monetag config' });
-      }
-    })();
+    void loadSettings();
   }, []);
 
   const postbackTemplateUrl = `${window.location.origin}/api/monetag/postback?ymid={ymid}&zone_id={zone_id}&event_type={event_type}&reward_event_type={reward_event_type}&estimated_price={estimated_price}${
-    postbackSecret ? `&secret=${encodeURIComponent(postbackSecret)}` : ''
+    revealedSecretOnce
+      ? `&secret=${encodeURIComponent(revealedSecretOnce)}`
+      : secretSet
+      ? '&secret=YOUR_POSTBACK_SECRET'
+      : ''
   }`;
 
   const copyPostbackUrl = async () => {
@@ -44,18 +54,50 @@ export const MonetagModule: React.FC = () => {
     setSaving(true);
     setFeedback(null);
     try {
-      await apiFetch('/api/settings', {
+      const updated = await apiFetch<SystemSettings>('/api/settings', {
         method: 'PUT',
         body: JSON.stringify({
           monetag_zone_id: zoneId.trim(),
           monetag_sdk_url: sdkUrl.trim(),
-          monetag_postback_secret: postbackSecret.trim(),
           require_postback_secret: requireSecret ? 1 : 0,
         }),
       });
-      setFeedback({ type: 'ok', text: 'Monetag configuration updated.' });
+      setSecretMasked(updated.monetag_postback_secret_masked || '');
+      setSecretSet(Boolean(updated.monetag_secret_set));
+      setFeedback({ type: 'ok', text: 'Monetag Zone & SDK configuration updated.' });
     } catch (err) {
       setFeedback({ type: 'err', text: err instanceof Error ? err.message : 'Failed to save Monetag config' });
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleRotateSecret = async (generateRandom: boolean) => {
+    setFeedback(null);
+    setSaving(true);
+    try {
+      const res = await apiFetch<{
+        ok: boolean;
+        new_secret_once: string;
+        settings: SystemSettings;
+      }>('/api/settings/rotate-monetag-secret', {
+        method: 'POST',
+        body: JSON.stringify({
+          monetag_postback_secret: generateRandom ? '' : newPostbackSecret.trim(),
+          generate_random: generateRandom,
+        }),
+      });
+      setRevealedSecretOnce(res.new_secret_once);
+      setNewPostbackSecret('');
+      setSecretMasked(res.settings.monetag_postback_secret_masked || '');
+      setSecretSet(Boolean(res.settings.monetag_secret_set));
+      setRequireSecret(true);
+      setFeedback({
+        type: 'ok',
+        text: 'Postback secret rotated and encrypted at rest. Copy the updated URL below now.',
+      });
+    } catch (err) {
+      setFeedback({ type: 'err', text: err instanceof Error ? err.message : 'Failed to rotate secret' });
     } finally {
       setSaving(false);
     }
@@ -103,96 +145,129 @@ export const MonetagModule: React.FC = () => {
       )}
 
       <div className="grid grid-cols-1 xl:grid-cols-12 gap-6 items-start">
-        <form
-          onSubmit={handleSave}
-          className="xl:col-span-7 rounded-xl bg-[#0B1120] border border-slate-800/80 p-6 space-y-5"
-        >
-          <div className="flex items-center justify-between border-b border-slate-800 pb-3">
-            <div>
-              <h2 className="text-base font-semibold text-white">Monetag TMA SDK & Postback</h2>
-              <p className="text-xs text-slate-400 mt-0.5">
-                Rewards unlock strictly on server-side valued postbacks — never frontend clicks or timers.
+        <div className="xl:col-span-7 space-y-6">
+          <form
+            onSubmit={handleSave}
+            className="rounded-xl bg-[#0B1120] border border-slate-800/80 p-6 space-y-5"
+          >
+            <div className="flex items-center justify-between border-b border-slate-800 pb-3">
+              <div>
+                <h2 className="text-base font-semibold text-white">Monetag TMA SDK & Postback</h2>
+                <p className="text-xs text-slate-400 mt-0.5">
+                  Rewards unlock strictly on server-side valued postbacks — never frontend clicks or timers.
+                </p>
+              </div>
+              <ShieldCheck className="w-5 h-5 text-sky-400" />
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+              <div>
+                <label className="block text-xs text-slate-400 mb-1.5">Monetag Zone ID</label>
+                <input
+                  type="text"
+                  value={zoneId}
+                  onChange={(e) => setZoneId(e.target.value)}
+                  placeholder="e.g. 8912345"
+                  className="w-full px-3 py-2 rounded-lg bg-[#070B16] border border-slate-800 text-sm text-white font-mono-tabular focus:outline-none focus:border-sky-400"
+                />
+              </div>
+              <div>
+                <label className="block text-xs text-slate-400 mb-1.5">Official TMA SDK Script URL</label>
+                <input
+                  type="text"
+                  value={sdkUrl}
+                  onChange={(e) => setSdkUrl(e.target.value)}
+                  placeholder="//libtl.com/sdk.js"
+                  className="w-full px-3 py-2 rounded-lg bg-[#070B16] border border-slate-800 text-sm text-white font-mono-tabular focus:outline-none focus:border-sky-400"
+                />
+              </div>
+            </div>
+
+            <label className="flex items-center gap-2.5 text-xs text-slate-200 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={requireSecret}
+                onChange={(e) => setRequireSecret(e.target.checked)}
+                className="rounded border-slate-700 bg-slate-900 text-sky-500"
+              />
+              <span>Reject Postback Requests Missing Valid Shared Secret</span>
+            </label>
+
+            <div className="p-4 rounded-xl bg-[#070B16] border border-slate-800 space-y-2">
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-medium text-slate-300">
+                  Monetag Dashboard Postback Endpoint URL
+                </span>
+                <button
+                  type="button"
+                  onClick={() => void copyPostbackUrl()}
+                  className="text-xs text-sky-400 hover:text-sky-300 flex items-center gap-1 cursor-pointer"
+                >
+                  {copied ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                  <span>{copied ? 'Copied' : 'Copy URL'}</span>
+                </button>
+              </div>
+              {revealedSecretOnce && (
+                <p className="text-[11px] text-amber-300">
+                  One-time secret reveal active below — copy and save this URL in Monetag before leaving this view.
+                </p>
+              )}
+              <p className="text-xs font-mono-tabular text-sky-300/90 break-all select-all">
+                {postbackTemplateUrl}
               </p>
             </div>
-            <ShieldCheck className="w-5 h-5 text-sky-400" />
-          </div>
 
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-            <div>
-              <label className="block text-xs text-slate-400 mb-1.5">Monetag Zone ID</label>
-              <input
-                type="text"
-                value={zoneId}
-                onChange={(e) => setZoneId(e.target.value)}
-                placeholder="e.g. 8912345"
-                className="w-full px-3 py-2 rounded-lg bg-[#070B16] border border-slate-800 text-sm text-white font-mono-tabular focus:outline-none focus:border-sky-400"
-              />
-            </div>
-            <div>
-              <label className="block text-xs text-slate-400 mb-1.5">Official TMA SDK Script URL</label>
-              <input
-                type="text"
-                value={sdkUrl}
-                onChange={(e) => setSdkUrl(e.target.value)}
-                placeholder="//libtl.com/sdk.js"
-                className="w-full px-3 py-2 rounded-lg bg-[#070B16] border border-slate-800 text-sm text-white font-mono-tabular focus:outline-none focus:border-sky-400"
-              />
-            </div>
-          </div>
-
-          <div>
-            <label className="block text-xs text-slate-400 mb-1.5">
-              Postback Shared Secret (recommended for production hardening)
-            </label>
-            <input
-              type="text"
-              value={postbackSecret}
-              onChange={(e) => setPostbackSecret(e.target.value)}
-              placeholder="Random strong secret appended to your Monetag postback URL"
-              className="w-full px-3 py-2 rounded-lg bg-[#070B16] border border-slate-800 text-sm text-white font-mono-tabular focus:outline-none focus:border-sky-400"
-            />
-          </div>
-
-          <label className="flex items-center gap-2.5 text-xs text-slate-200 cursor-pointer">
-            <input
-              type="checkbox"
-              checked={requireSecret}
-              onChange={(e) => setRequireSecret(e.target.checked)}
-              className="rounded border-slate-700 bg-slate-900 text-sky-500"
-            />
-            <span>Reject Postback Requests Missing Valid Shared Secret</span>
-          </label>
-
-          <div className="p-4 rounded-xl bg-[#070B16] border border-slate-800 space-y-2">
-            <div className="flex items-center justify-between">
-              <span className="text-xs font-medium text-slate-300">
-                Monetag Dashboard Postback Endpoint URL
-              </span>
+            <div className="flex justify-end">
               <button
-                type="button"
-                onClick={() => void copyPostbackUrl()}
-                className="text-xs text-sky-400 hover:text-sky-300 flex items-center gap-1 cursor-pointer"
+                type="submit"
+                disabled={saving}
+                className="electric-cta px-5 py-2.5 rounded-lg text-xs font-medium text-white flex items-center gap-2 cursor-pointer"
               >
-                {copied ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
-                <span>{copied ? 'Copied' : 'Copy URL'}</span>
+                <Save className="w-4 h-4" />
+                <span>{saving ? 'Saving...' : 'Save Monetag Settings'}</span>
               </button>
             </div>
-            <p className="text-xs font-mono-tabular text-sky-300/90 break-all select-all">
-              {postbackTemplateUrl}
-            </p>
-          </div>
+          </form>
 
-          <div className="flex justify-end">
-            <button
-              type="submit"
-              disabled={saving}
-              className="electric-cta px-5 py-2.5 rounded-lg text-xs font-medium text-white flex items-center gap-2 cursor-pointer"
-            >
-              <Save className="w-4 h-4" />
-              <span>{saving ? 'Saving...' : 'Save Monetag Configuration'}</span>
-            </button>
+          {/* Postback Secret Rotation Card */}
+          <div className="rounded-xl bg-[#0B1120] border border-slate-800/80 p-6 space-y-4">
+            <div className="flex items-center justify-between border-b border-slate-800 pb-3">
+              <div className="flex items-center gap-2">
+                <KeyRound className="w-4 h-4 text-sky-400" />
+                <h3 className="text-sm font-semibold text-white">Rotate Encrypted Postback Secret</h3>
+              </div>
+              <span className="text-xs font-mono-tabular text-slate-400">
+                {secretSet ? `Saved: ${secretMasked}` : 'Not configured'}
+              </span>
+            </div>
+
+            <div className="flex flex-col sm:flex-row gap-3">
+              <input
+                type="password"
+                value={newPostbackSecret}
+                onChange={(e) => setNewPostbackSecret(e.target.value)}
+                placeholder="Enter custom secret (min 8 chars)"
+                className="flex-1 px-3 py-2 rounded-lg bg-[#070B16] border border-slate-800 text-sm text-white font-mono-tabular focus:outline-none focus:border-sky-400"
+              />
+              <button
+                type="button"
+                disabled={saving || newPostbackSecret.trim().length < 8}
+                onClick={() => void handleRotateSecret(false)}
+                className="px-4 py-2 rounded-lg bg-sky-500/15 border border-sky-400/30 text-sky-300 text-xs font-medium hover:bg-sky-500/25 disabled:opacity-40 cursor-pointer"
+              >
+                Set Custom Secret
+              </button>
+              <button
+                type="button"
+                disabled={saving}
+                onClick={() => void handleRotateSecret(true)}
+                className="px-4 py-2 rounded-lg bg-emerald-500/15 border border-emerald-400/30 text-emerald-300 text-xs font-medium hover:bg-emerald-500/25 cursor-pointer"
+              >
+                Auto-Generate Secret
+              </button>
+            </div>
           </div>
-        </form>
+        </div>
 
         {/* Staging Postback Tester */}
         <form

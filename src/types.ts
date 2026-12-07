@@ -1,7 +1,37 @@
 export interface AuthStatus {
   needs_setup: boolean;
+  setup_completed: boolean;
+  admin_claimed: boolean;
   env_configured: boolean;
   username_hint?: string;
+}
+
+export interface SetupStatus {
+  setup_completed: boolean;
+  setup_step: number;
+  admin_claimed: boolean;
+  env_admin_configured: boolean;
+  username_hint: string;
+  bot_configured: boolean;
+  bot_username: string;
+  bot_token_masked: string;
+  owner_id: string;
+  owner_verified: boolean;
+  monetag_zone_id: string;
+  monetag_secret_set: boolean;
+  monetag_secret_masked: string;
+  require_postback_secret: boolean;
+  encryption_key_env_configured: boolean;
+  database_connected: boolean;
+}
+
+export interface TenantInfo {
+  id: number;
+  slug: string;
+  name: string;
+  plan_tier: string;
+  max_destinations: number;
+  max_templates: number;
 }
 
 export interface AdminSession {
@@ -23,15 +53,21 @@ export interface SystemSettings {
   miniapp_subtitle: string;
   monetag_zone_id: string;
   monetag_sdk_url: string;
-  monetag_postback_secret: string;
   require_postback_secret: number;
   global_access_url: string;
   access_cooldown_minutes: number;
   referral_enabled: number;
   require_init_data_in_prod: number;
   bot_token_configured?: boolean;
+  bot_token_masked?: string;
+  bot_token_source?: 'env' | 'encrypted_db' | 'none';
   owner_env_configured?: boolean;
   monetag_secret_set?: boolean;
+  monetag_postback_secret_masked?: string;
+  encryption_key_env_configured?: boolean;
+  setup_completed?: number;
+  setup_step?: number;
+  tenant?: TenantInfo | null;
   updated_at?: string;
 }
 

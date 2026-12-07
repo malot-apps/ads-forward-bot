@@ -9,6 +9,8 @@ class Settings(BaseSettings):
     database_url: str = 'postgresql+asyncpg://telepulse_app:changeme@postgres:5432/telepulse'
     redis_url: str = 'redis://redis:6379/0'
     session_secret: str = secrets.token_hex(32)
+    encryption_key: str = ''
+    uvicorn_workers: int = 1
 
     admin_username: str = ''
     admin_password: str = ''
@@ -22,3 +24,4 @@ class Settings(BaseSettings):
 
 
 settings = Settings()
+

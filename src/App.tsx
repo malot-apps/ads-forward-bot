@@ -3,18 +3,36 @@ import { apiFetch, setInMemorySession } from './api';
 import { AuthGate } from './components/AuthGate';
 import { DashboardShell } from './components/DashboardShell';
 import { MiniAppView } from './components/MiniAppView';
+import { SetupWizard } from './components/SetupWizard';
 import type { AdminSession, AuthStatus } from './types';
+
+const FALLBACK_AUTH: AuthStatus = {
+  needs_setup: false,
+  setup_completed: false,
+  admin_claimed: false,
+  env_configured: false,
+};
 
 export default function App() {
   const isMiniAppRoute = window.location.pathname.startsWith('/miniapp');
 
   const [authStatus, setAuthStatus] = useState<AuthStatus | null>(null);
   const [session, setSession] = useState<AdminSession | null>(null);
+  const [reviewSetup, setReviewSetup] = useState(false);
   const [viewMode, setViewMode] = useState<'admin' | 'miniapp'>(
     isMiniAppRoute ? 'miniapp' : 'admin'
   );
   const [previewToken, setPreviewToken] = useState<string | undefined>(undefined);
   const [loading, setLoading] = useState(!isMiniAppRoute);
+
+  const refreshAuthStatus = async () => {
+    try {
+      const status = await apiFetch<AuthStatus>('/api/auth/status');
+      setAuthStatus(status);
+    } catch {
+      setAuthStatus(FALLBACK_AUTH);
+    }
+  };
 
   useEffect(() => {
     const qs = new URLSearchParams(window.location.search);
@@ -24,14 +42,8 @@ export default function App() {
     if (isMiniAppRoute) return;
 
     void (async () => {
-      try {
-        const status = await apiFetch<AuthStatus>('/api/auth/status');
-        setAuthStatus(status);
-      } catch {
-        setAuthStatus({ needs_setup: false, env_configured: false });
-      } finally {
-        setLoading(false);
-      }
+      await refreshAuthStatus();
+      setLoading(false);
     })();
   }, [isMiniAppRoute]);
 
@@ -56,11 +68,8 @@ export default function App() {
     }
     setInMemorySession(null);
     setSession(null);
-    const status = await apiFetch<AuthStatus>('/api/auth/status').catch(() => ({
-      needs_setup: false,
-      env_configured: false,
-    }));
-    setAuthStatus(status);
+    setReviewSetup(false);
+    await refreshAuthStatus();
   };
 
   if (viewMode === 'miniapp') {
@@ -86,6 +95,25 @@ export default function App() {
     );
   }
 
+  // First-time launch before admin account exists: launch Bengali Setup Wizard directly at Step 1
+  if (authStatus.needs_setup && !session) {
+    return (
+      <SetupWizard
+        authStatus={authStatus}
+        session={null}
+        onAuthenticated={(s) => {
+          setSession(s);
+          setAuthStatus((prev) => (prev ? { ...prev, needs_setup: false, admin_claimed: true } : prev));
+        }}
+        onSetupComplete={() => {
+          setAuthStatus((prev) => (prev ? { ...prev, setup_completed: true } : prev));
+          setReviewSetup(false);
+        }}
+      />
+    );
+  }
+
+  // Existing admin must sign in first
   if (!session) {
     return (
       <AuthGate
@@ -97,11 +125,29 @@ export default function App() {
     );
   }
 
+  // Authenticated, but setup still incomplete OR user opened Wizard from Settings
+  if (!authStatus.setup_completed || reviewSetup) {
+    return (
+      <SetupWizard
+        authStatus={authStatus}
+        session={session}
+        onAuthenticated={(s) => setSession(s)}
+        onSetupComplete={() => {
+          setAuthStatus((prev) => (prev ? { ...prev, setup_completed: true } : prev));
+          setReviewSetup(false);
+        }}
+        onBackToDashboard={authStatus.setup_completed ? () => setReviewSetup(false) : undefined}
+      />
+    );
+  }
+
   return (
     <DashboardShell
       username={session.username}
       onLogout={() => void handleLogout()}
       onOpenMiniAppPreview={() => void handleOpenMiniAppPreview()}
+      onOpenSetupWizard={() => setReviewSetup(true)}
     />
   );
 }
+

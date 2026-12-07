@@ -4,17 +4,22 @@ import { db, getSystemSettings, writeAuditLog } from './db.ts';
 import {
   createAdminSession,
   createMiniAppPreviewToken,
+  encryptSecret,
   getAuthStatus,
   getClientIp,
+  getEffectiveMonetagSecret,
   hashPassword,
+  isEncryptionKeyEnvConfigured,
   isEnvAdminConfigured,
   isValidHttpUrl,
+  maskSecret,
   rateLimit,
   requireAdminAuth,
   safeTimingEqual,
   sha256,
   verifyAdminCredentials,
   verifyMiniAppPreviewToken,
+  verifyPassword,
   verifyTelegramInitData,
   type AuthenticatedRequest,
   type TelegramInitUser,
@@ -22,12 +27,15 @@ import {
 import { runSchedulerTick } from './scheduler.ts';
 import {
   callTelegramApi,
+  callTelegramApiWithToken,
   checkUserMembership,
   formatTemplateMessage,
   getBotToken,
   sendFormattedPost,
+  startTelegramBotPolling,
   type InlineButtonItem,
 } from './telegram.ts';
+import { checkTenantQuota, DEFAULT_TENANT_ID, getTenantContext } from './tenant.ts';
 
 interface MiniAppRequest extends Request {
   tgUser?: TelegramInitUser;
@@ -78,7 +86,7 @@ function processMonetagPostback(params: {
   isAdminSimulation?: boolean;
 }): { httpStatus: number; body: Record<string, unknown> } {
   const settings = getSystemSettings();
-  const configuredSecret = String(settings.monetag_postback_secret || process.env.MONETAG_POSTBACK_SECRET || '').trim();
+  const configuredSecret = getEffectiveMonetagSecret(settings);
   const requireSecret = Boolean(settings.require_postback_secret) || Boolean(configuredSecret);
 
   let signatureValid = true;
@@ -396,6 +404,241 @@ export function createApiRouter(): express.Router {
     res.json({ ok: true });
   });
 
+  // ---------------- FIRST-TIME EASY SETUP WIZARD ----------------
+  router.get('/setup/status', (_req: Request, res: Response) => {
+    const auth = getAuthStatus();
+    const settings = getSystemSettings();
+    const botToken = getBotToken();
+    const monetagSecret = getEffectiveMonetagSecret(settings);
+    const ownerId = String(settings?.telegram_owner_id || process.env.TELEGRAM_OWNER_ID || '').trim();
+
+    res.json({
+      setup_completed: Boolean(Number(settings?.setup_completed || 0) === 1),
+      setup_step: Number(settings?.setup_step || 1),
+      admin_claimed: auth.admin_claimed,
+      env_admin_configured: auth.env_configured,
+      username_hint: auth.username_hint || '',
+      bot_configured: Boolean(botToken),
+      bot_username: String(settings?.bot_username || ''),
+      bot_token_masked: botToken ? maskSecret(botToken, 6, 4) : '',
+      owner_id: ownerId,
+      owner_verified: /^\d{5,20}$/.test(ownerId),
+      monetag_zone_id: String(settings?.monetag_zone_id || process.env.MONETAG_ZONE_ID || ''),
+      monetag_secret_set: Boolean(monetagSecret),
+      monetag_secret_masked: monetagSecret ? maskSecret(monetagSecret, 4, 4) : '',
+      require_postback_secret: Number(settings?.require_postback_secret || 0) === 1,
+      encryption_key_env_configured: isEncryptionKeyEnvConfigured(),
+      database_connected: true,
+    });
+  });
+
+  router.post('/setup/validate-bot', requireAdminAuth, async (req: AuthenticatedRequest, res: Response) => {
+    const { bot_token, use_existing } = req.body as { bot_token?: string; use_existing?: boolean };
+    const candidate = use_existing ? getBotToken() : String(bot_token || '').trim();
+
+    if (!candidate || !/^\d{5,15}:[A-Za-z0-9_-]{20,}$/.test(candidate)) {
+      res.status(400).json({
+        error: 'সঠিক টেলিগ্রাম বট টোকেন দিন (উদাহরণ: 123456789:AAH...)।',
+      });
+      return;
+    }
+
+    try {
+      const me = await callTelegramApiWithToken<{ id: number; username: string; first_name: string }>(
+        candidate,
+        'getMe'
+      );
+      if (!use_existing && !process.env.TELEGRAM_BOT_TOKEN) {
+        const encrypted = encryptSecret(candidate);
+        db.prepare(`
+          UPDATE system_settings
+          SET telegram_bot_token_enc = ?, bot_username = ?, setup_step = MAX(setup_step, 3), updated_at = datetime('now')
+          WHERE id = 1
+        `).run(encrypted, me.username);
+      } else {
+        db.prepare(`
+          UPDATE system_settings
+          SET bot_username = ?, setup_step = MAX(setup_step, 3), updated_at = datetime('now')
+          WHERE id = 1
+        `).run(me.username);
+      }
+
+      startTelegramBotPolling();
+      writeAuditLog(
+        req.adminUser || 'admin',
+        'setup_bot_validated',
+        'telegram_bot',
+        String(me.id),
+        { username: me.username },
+        getClientIp(req)
+      );
+
+      res.json({
+        ok: true,
+        bot: me,
+        bot_token_masked: maskSecret(candidate, 6, 4),
+      });
+    } catch (err) {
+      res.status(400).json({
+        error: `টেলিগ্রাম getMe যাচাই ব্যর্থ হয়েছে: ${err instanceof Error ? err.message : 'Invalid bot token'}`,
+      });
+    }
+  });
+
+  router.post('/setup/validate-owner', requireAdminAuth, async (req: AuthenticatedRequest, res: Response) => {
+    const { owner_id, send_test_ping } = req.body as { owner_id?: string; send_test_ping?: boolean };
+    const cleanOwnerId = String(owner_id || '').trim();
+
+    if (!/^\d{5,20}$/.test(cleanOwnerId)) {
+      res.status(400).json({
+        error: 'সঠিক সংখ্যাসূচক টেলিগ্রাম ওনার আইডি দিন (যেমন: 123456789)। @userinfobot থেকে আইডি পেতে পারেন।',
+      });
+      return;
+    }
+
+    let pingSent = false;
+    let ownerName = '';
+    const botToken = getBotToken();
+    if (send_test_ping && botToken) {
+      try {
+        const chat = await callTelegramApi<{ id: number; first_name?: string; username?: string }>('getChat', {
+          chat_id: cleanOwnerId,
+        });
+        ownerName = chat.username ? `@${chat.username}` : chat.first_name || cleanOwnerId;
+        await callTelegramApi('sendMessage', {
+          chat_id: cleanOwnerId,
+          text: '✅ TelePulse Setup Verification: আপনার টেলিগ্রাম ওনার আইডি সফলভাবে যাচাই হয়েছে!',
+        });
+        pingSent = true;
+      } catch (err) {
+        res.status(400).json({
+          error: `ওনার আইডিতে বার্তা পাঠানো যায়নি: ${err instanceof Error ? err.message : 'Start your bot first with /start'}`,
+        });
+        return;
+      }
+    }
+
+    db.prepare(`
+      UPDATE system_settings
+      SET telegram_owner_id = ?, setup_step = MAX(setup_step, 4), updated_at = datetime('now')
+      WHERE id = 1
+    `).run(cleanOwnerId);
+
+    writeAuditLog(
+      req.adminUser || 'admin',
+      'setup_owner_validated',
+      'system_settings',
+      '1',
+      { owner_id: cleanOwnerId, pingSent },
+      getClientIp(req)
+    );
+
+    res.json({
+      ok: true,
+      owner_id: cleanOwnerId,
+      owner_name: ownerName,
+      ping_sent: pingSent,
+    });
+  });
+
+  router.post('/setup/monetag', requireAdminAuth, (req: AuthenticatedRequest, res: Response) => {
+    const {
+      monetag_zone_id,
+      monetag_postback_secret,
+      require_postback_secret = true,
+      generate_secret = false,
+    } = req.body as {
+      monetag_zone_id?: string;
+      monetag_postback_secret?: string;
+      require_postback_secret?: boolean;
+      generate_secret?: boolean;
+    };
+
+    const cleanZone = String(monetag_zone_id || '').trim();
+    if (!/^\d{4,15}$/.test(cleanZone)) {
+      res.status(400).json({
+        error: 'সঠিক Monetag Zone ID দিন (শুধুমাত্র সংখ্যা, যেমন: 8912345)।',
+      });
+      return;
+    }
+
+    const currentSettings = getSystemSettings();
+    let finalSecret = '';
+    if (generate_secret) {
+      finalSecret = crypto.randomBytes(20).toString('hex');
+    } else if (monetag_postback_secret && String(monetag_postback_secret).trim()) {
+      finalSecret = String(monetag_postback_secret).trim();
+    } else {
+      finalSecret = getEffectiveMonetagSecret(currentSettings);
+    }
+
+    if (require_postback_secret && finalSecret.length < 8) {
+      res.status(400).json({
+        error: 'নিরাপদ Postback Secret কমপক্ষে ৮ অক্ষরের হতে হবে অথবা অটো-জেনারেট ব্যবহার করুন।',
+      });
+      return;
+    }
+
+    const encSecret = finalSecret ? encryptSecret(finalSecret) : '';
+    db.prepare(`
+      UPDATE system_settings
+      SET monetag_zone_id = ?,
+          monetag_postback_secret = '',
+          monetag_postback_secret_enc = ?,
+          require_postback_secret = ?,
+          setup_step = MAX(setup_step, 5),
+          updated_at = datetime('now')
+      WHERE id = 1
+    `).run(cleanZone, encSecret, require_postback_secret ? 1 : 0);
+
+    writeAuditLog(req.adminUser || 'admin', 'setup_monetag_saved', 'system_settings', '1', { zone_id: cleanZone }, getClientIp(req));
+
+    res.json({
+      ok: true,
+      monetag_zone_id: cleanZone,
+      monetag_secret_set: Boolean(finalSecret),
+      monetag_secret_masked: finalSecret ? maskSecret(finalSecret, 4, 4) : '',
+      // Returned once immediately upon creation/rotation so user can paste it into Monetag dashboard
+      generated_secret_once: generate_secret ? finalSecret : undefined,
+    });
+  });
+
+  router.post('/setup/complete', requireAdminAuth, (req: AuthenticatedRequest, res: Response) => {
+    const auth = getAuthStatus();
+    const settings = getSystemSettings();
+    const botToken = getBotToken();
+    const ownerId = String(settings?.telegram_owner_id || process.env.TELEGRAM_OWNER_ID || '').trim();
+    const zoneId = String(settings?.monetag_zone_id || process.env.MONETAG_ZONE_ID || '').trim();
+
+    if (!auth.admin_claimed) {
+      res.status(400).json({ error: 'প্রথমে অ্যাডমিন অ্যাকাউন্ট তৈরি করুন।' });
+      return;
+    }
+    if (!botToken) {
+      res.status(400).json({ error: 'টেলিগ্রাম বট টোকেন যাচাই করা হয়নি।' });
+      return;
+    }
+    if (!/^\d{5,20}$/.test(ownerId)) {
+      res.status(400).json({ error: 'টেলিগ্রাম ওনার আইডি যাচাই করা হয়নি।' });
+      return;
+    }
+    if (!/^\d{4,15}$/.test(zoneId)) {
+      res.status(400).json({ error: 'Monetag Zone ID কনফিগার করা হয়নি।' });
+      return;
+    }
+
+    db.prepare(`
+      UPDATE system_settings
+      SET setup_completed = 1, setup_step = 6, updated_at = datetime('now')
+      WHERE id = 1
+    `).run();
+
+    startTelegramBotPolling();
+    writeAuditLog(req.adminUser || 'admin', 'setup_completed', 'system_settings', '1', {}, getClientIp(req));
+
+    res.json({ ok: true, setup_completed: true });
+  });
+
   // ---------------- ANALYTICS OVERVIEW ----------------
   router.get('/analytics/overview', requireAdminAuth, (_req: AuthenticatedRequest, res: Response) => {
     const destActive = (db.prepare('SELECT COUNT(*) as c FROM destinations WHERE is_active = 1').get() as { c: number }).c;
@@ -456,6 +699,7 @@ export function createApiRouter(): express.Router {
       },
       daily_posts: dailyPosts,
       recent_activity: recentActivity,
+      tenant: getTenantContext(DEFAULT_TENANT_ID),
     });
   });
 
@@ -491,14 +735,21 @@ export function createApiRouter(): express.Router {
       return;
     }
 
+    const quota = checkTenantQuota(DEFAULT_TENANT_ID, 'destinations');
+    if (!quota.allowed) {
+      res.status(403).json({ error: `Destination limit reached (${quota.current}/${quota.limit}).` });
+      return;
+    }
+
     try {
       const result = db
         .prepare(`
           INSERT INTO destinations (
-            chat_id, title, type, is_active, posting_interval_minutes, delete_after_minutes, access_url, verify_membership, next_post_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
+            tenant_id, chat_id, title, type, is_active, posting_interval_minutes, delete_after_minutes, access_url, verify_membership, next_post_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
         `)
         .run(
+          DEFAULT_TENANT_ID,
           cleanChatId,
           cleanTitle,
           cleanType,
@@ -627,13 +878,20 @@ export function createApiRouter(): express.Router {
       return;
     }
 
+    const quota = checkTenantQuota(DEFAULT_TENANT_ID, 'templates');
+    if (!quota.allowed) {
+      res.status(403).json({ error: `Template limit reached (${quota.current}/${quota.limit}).` });
+      return;
+    }
+
     const buttonsStr = typeof inline_buttons_json === 'string' ? inline_buttons_json : JSON.stringify(inline_buttons_json || []);
     const result = db
       .prepare(`
-        INSERT INTO templates (name, title, caption, description, media_type, media_url, emojis, inline_buttons_json, is_active, sort_order)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        INSERT INTO templates (tenant_id, name, title, caption, description, media_type, media_url, emojis, inline_buttons_json, is_active, sort_order)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `)
       .run(
+        DEFAULT_TENANT_ID,
         cleanName,
         cleanTitle,
         String(caption || ''),
@@ -985,15 +1243,38 @@ export function createApiRouter(): express.Router {
     res.json(rows);
   });
 
-  // ---------------- SETTINGS & BOT / MONETAG CONFIG ----------------
-  router.get('/settings', requireAdminAuth, (_req: AuthenticatedRequest, res: Response) => {
-    const settings = getSystemSettings();
-    res.json({
-      ...settings,
-      bot_token_configured: Boolean(getBotToken()),
+  // ---------------- SETTINGS & BOT / MONETAG CONFIG (MASKED CREDENTIALS) ----------------
+  function serializeSafeSettings() {
+    const s = getSystemSettings();
+    const botToken = getBotToken();
+    const monetagSecret = getEffectiveMonetagSecret(s);
+    const {
+      telegram_bot_token_enc: _tEnc,
+      monetag_postback_secret: _mPlain,
+      monetag_postback_secret_enc: _mEnc,
+      instance_key_salt: _salt,
+      ...safeFields
+    } = s;
+
+    return {
+      ...safeFields,
+      bot_token_configured: Boolean(botToken),
+      bot_token_masked: botToken ? maskSecret(botToken, 6, 4) : '',
+      bot_token_source: process.env.TELEGRAM_BOT_TOKEN
+        ? 'env'
+        : s.telegram_bot_token_enc
+        ? 'encrypted_db'
+        : 'none',
       owner_env_configured: Boolean(process.env.TELEGRAM_OWNER_ID),
-      monetag_secret_set: Boolean(settings.monetag_postback_secret || process.env.MONETAG_POSTBACK_SECRET),
-    });
+      monetag_secret_set: Boolean(monetagSecret),
+      monetag_postback_secret_masked: monetagSecret ? maskSecret(monetagSecret, 4, 4) : '',
+      encryption_key_env_configured: isEncryptionKeyEnvConfigured(),
+      tenant: getTenantContext(DEFAULT_TENANT_ID),
+    };
+  }
+
+  router.get('/settings', requireAdminAuth, (_req: AuthenticatedRequest, res: Response) => {
+    res.json(serializeSafeSettings());
   });
 
   router.put('/settings', requireAdminAuth, (req: AuthenticatedRequest, res: Response) => {
@@ -1011,9 +1292,25 @@ export function createApiRouter(): express.Router {
       return;
     }
 
+    const ownerId = String(b.telegram_owner_id ?? current.telegram_owner_id ?? '').trim();
+    if (ownerId && !/^\d{5,20}$/.test(ownerId)) {
+      res.status(400).json({ error: 'Telegram Owner ID must be numeric (5-20 digits).' });
+      return;
+    }
+
     const intervalMins = Math.max(1, Number(b.global_posting_interval_minutes ?? current.global_posting_interval_minutes ?? 60));
     const deleteMins = Math.max(0, Number(b.global_delete_after_minutes ?? current.global_delete_after_minutes ?? 300));
     const cooldownMins = Math.max(1, Number(b.access_cooldown_minutes ?? current.access_cooldown_minutes ?? 5));
+
+    let nextSecretEnc = String(current.monetag_postback_secret_enc || '');
+    const incomingSecret = typeof b.monetag_postback_secret === 'string' ? b.monetag_postback_secret.trim() : '';
+    if (incomingSecret) {
+      if (incomingSecret.length < 8) {
+        res.status(400).json({ error: 'Monetag Postback Secret must be at least 8 characters.' });
+        return;
+      }
+      nextSecretEnc = encryptSecret(incomingSecret);
+    }
 
     db.prepare(`
       UPDATE system_settings
@@ -1026,7 +1323,8 @@ export function createApiRouter(): express.Router {
           miniapp_subtitle = ?,
           monetag_zone_id = ?,
           monetag_sdk_url = ?,
-          monetag_postback_secret = ?,
+          monetag_postback_secret = '',
+          monetag_postback_secret_enc = ?,
           require_postback_secret = ?,
           global_access_url = ?,
           access_cooldown_minutes = ?,
@@ -1038,13 +1336,13 @@ export function createApiRouter(): express.Router {
       intervalMins,
       deleteMins,
       b.scheduler_enabled !== undefined ? (b.scheduler_enabled ? 1 : 0) : Number(current.scheduler_enabled),
-      String(b.telegram_owner_id ?? current.telegram_owner_id ?? '').trim(),
+      ownerId,
       miniappUrl,
       String(b.miniapp_title ?? current.miniapp_title ?? ''),
       String(b.miniapp_subtitle ?? current.miniapp_subtitle ?? ''),
       String(b.monetag_zone_id ?? current.monetag_zone_id ?? '').trim(),
       String(b.monetag_sdk_url ?? current.monetag_sdk_url ?? '//libtl.com/sdk.js').trim(),
-      String(b.monetag_postback_secret ?? current.monetag_postback_secret ?? '').trim(),
+      nextSecretEnc,
       b.require_postback_secret !== undefined ? (b.require_postback_secret ? 1 : 0) : Number(current.require_postback_secret),
       globalAccessUrl,
       cooldownMins,
@@ -1053,7 +1351,91 @@ export function createApiRouter(): express.Router {
     );
 
     writeAuditLog(req.adminUser || 'admin', 'settings_updated', 'system_settings', '1', {}, getClientIp(req));
-    res.json(getSystemSettings());
+    res.json(serializeSafeSettings());
+  });
+
+  router.post('/settings/rotate-bot-token', requireAdminAuth, async (req: AuthenticatedRequest, res: Response) => {
+    if (process.env.TELEGRAM_BOT_TOKEN) {
+      res.status(409).json({ error: 'Bot token is locked to server environment variable TELEGRAM_BOT_TOKEN.' });
+      return;
+    }
+    const { bot_token } = req.body as { bot_token?: string };
+    const clean = String(bot_token || '').trim();
+    if (!clean || !/^\d{5,15}:[A-Za-z0-9_-]{20,}$/.test(clean)) {
+      res.status(400).json({ error: 'Invalid Telegram Bot Token format.' });
+      return;
+    }
+    try {
+      const me = await callTelegramApiWithToken<{ id: number; username: string; first_name: string }>(clean, 'getMe');
+      const encrypted = encryptSecret(clean);
+      db.prepare(`
+        UPDATE system_settings
+        SET telegram_bot_token_enc = ?, bot_username = ?, updated_at = datetime('now')
+        WHERE id = 1
+      `).run(encrypted, me.username);
+      startTelegramBotPolling();
+      writeAuditLog(req.adminUser || 'admin', 'bot_token_rotated', 'telegram_bot', String(me.id), { username: me.username }, getClientIp(req));
+      res.json({ ok: true, bot: me, settings: serializeSafeSettings() });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Telegram getMe validation failed' });
+    }
+  });
+
+  router.post('/settings/rotate-monetag-secret', requireAdminAuth, (req: AuthenticatedRequest, res: Response) => {
+    const { monetag_postback_secret, generate_random = false } = req.body as {
+      monetag_postback_secret?: string;
+      generate_random?: boolean;
+    };
+    const nextSecret = generate_random
+      ? crypto.randomBytes(20).toString('hex')
+      : String(monetag_postback_secret || '').trim();
+
+    if (nextSecret.length < 8) {
+      res.status(400).json({ error: 'Monetag Postback Secret must be at least 8 characters.' });
+      return;
+    }
+
+    const encrypted = encryptSecret(nextSecret);
+    db.prepare(`
+      UPDATE system_settings
+      SET monetag_postback_secret = '', monetag_postback_secret_enc = ?, require_postback_secret = 1, updated_at = datetime('now')
+      WHERE id = 1
+    `).run(encrypted);
+
+    writeAuditLog(req.adminUser || 'admin', 'monetag_secret_rotated', 'system_settings', '1', {}, getClientIp(req));
+    res.json({
+      ok: true,
+      new_secret_once: nextSecret,
+      settings: serializeSafeSettings(),
+    });
+  });
+
+  router.post('/settings/rotate-admin-password', requireAdminAuth, (req: AuthenticatedRequest, res: Response) => {
+    if (isEnvAdminConfigured()) {
+      res.status(409).json({ error: 'Admin password is managed via environment variable ADMIN_PASSWORD.' });
+      return;
+    }
+    const { current_password, new_password } = req.body as { current_password?: string; new_password?: string };
+    const row = db
+      .prepare('SELECT username, password_hash FROM admin_credentials WHERE id = 1')
+      .get() as { username: string; password_hash: string } | undefined;
+
+    if (!row || !verifyPassword(String(current_password || ''), row.password_hash)) {
+      res.status(401).json({ error: 'Current password is incorrect.' });
+      return;
+    }
+    if (!new_password || new_password.length < 8) {
+      res.status(400).json({ error: 'New password must be at least 8 characters.' });
+      return;
+    }
+
+    const nextHash = hashPassword(new_password);
+    db.prepare("UPDATE admin_credentials SET password_hash = ?, updated_at = datetime('now') WHERE id = 1").run(nextHash);
+    if (req.sessionId) {
+      db.prepare('DELETE FROM admin_sessions WHERE id != ?').run(req.sessionId);
+    }
+    writeAuditLog(req.adminUser || 'admin', 'admin_password_rotated', 'admin_credentials', '1', {}, getClientIp(req));
+    res.json({ ok: true });
   });
 
   router.post('/settings/test-bot', requireAdminAuth, async (req: AuthenticatedRequest, res: Response) => {
@@ -1194,12 +1576,21 @@ export function createApiRouter(): express.Router {
     res.json(rows);
   });
 
-  // ---------------- BACKUP & RESTORE ----------------
+  // ---------------- BACKUP & RESTORE (NEVER EXPORTS RAW OR ENCRYPTED CREDENTIALS) ----------------
   router.get('/backup/export', requireAdminAuth, (req: AuthenticatedRequest, res: Response) => {
+    const rawSettings = db.prepare('SELECT * FROM system_settings WHERE id = 1').get() as Record<string, unknown>;
+    const {
+      telegram_bot_token_enc: _tEnc,
+      monetag_postback_secret: _mPlain,
+      monetag_postback_secret_enc: _mEnc,
+      instance_key_salt: _salt,
+      ...safeSettings
+    } = rawSettings || {};
+
     const snapshot = {
       exported_at: new Date().toISOString(),
       version: 1,
-      system_settings: db.prepare('SELECT * FROM system_settings WHERE id = 1').get(),
+      system_settings: safeSettings,
       destinations: db.prepare('SELECT * FROM destinations ORDER BY id ASC').all(),
       templates: db.prepare('SELECT * FROM templates ORDER BY id ASC').all(),
       main_posts: db.prepare('SELECT * FROM main_posts ORDER BY id ASC').all(),

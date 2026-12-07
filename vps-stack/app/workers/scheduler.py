@@ -11,11 +11,22 @@ from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 from redis.asyncio import Redis
 from sqlalchemy import and_, or_, select
 from app.core.config import settings
+from app.core.security import decrypt_secret
 from app.db.models import Destination, PostingHistory, PostingQueue, PostTemplate, SystemSetting
 from app.db.session import AsyncSessionLocal
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger('telepulse.worker')
+
+
+async def resolve_bot_token() -> str:
+    if settings.telegram_bot_token.strip():
+        return settings.telegram_bot_token.strip()
+    async with AsyncSessionLocal() as db:
+        sys_cfg = (await db.execute(select(SystemSetting).where(SystemSetting.id == 1))).scalar_one_or_none()
+        if sys_cfg and sys_cfg.telegram_bot_token_enc:
+            return decrypt_secret(sys_cfg.telegram_bot_token_enc)
+    return ''
 
 
 async def process_due_jobs(bot: Bot, redis: Redis) -> None:
@@ -145,15 +156,21 @@ def func_due_filter(now: datetime):
 
 
 async def run_worker() -> None:
-    if not settings.telegram_bot_token:
-        logger.warning('TELEGRAM_BOT_TOKEN missing; worker waiting.')
-        while not settings.telegram_bot_token:
-            await asyncio.sleep(30)
-
-    bot = Bot(token=settings.telegram_bot_token, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
     redis = Redis.from_url(settings.redis_url, decode_responses=True)
+    current_token = ''
+    bot: Bot | None = None
+
     while True:
         try:
+            next_token = await resolve_bot_token()
+            if not next_token:
+                await asyncio.sleep(15)
+                continue
+            if next_token != current_token or bot is None:
+                if bot is not None:
+                    await bot.session.close()
+                current_token = next_token
+                bot = Bot(token=current_token, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
             await process_due_jobs(bot, redis)
         except Exception as err:
             logger.exception('Worker tick error: %s', err)
@@ -162,3 +179,4 @@ async def run_worker() -> None:
 
 if __name__ == '__main__':
     asyncio.run(run_worker())
+

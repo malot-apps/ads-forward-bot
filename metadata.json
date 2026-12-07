@@ -1,0 +1,6 @@
+{
+  "name": "TelePulse Automation Platform",
+  "description": "Production Telegram Automation Platform with Telegram Bot, Private Admin Dashboard, Persistent Auto-Posting Scheduler, and Monetag-Verified Bengali Mini App.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
